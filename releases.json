@@ -4,6 +4,21 @@
  "repo": "funwings77-sudo/golf",
  "releases": [
   {
+   "version": "1.0.77",
+   "code": 78,
+   "date": "2026-12-31T23:17:51.376Z",
+   "bytes": 6224178,
+   "sha256": "fe1f2f592e7be122b2715e52cb475df3e270abeb78b650f6c4bfcef8fd67d4cc",
+   "url": "https://github.com/funwings77-sudo/golf/releases/download/v1.0.77/pinpoint-caddie-1.0.77.apk",
+   "page": "https://github.com/funwings77-sudo/golf/releases/tag/v1.0.77",
+   "notes": [
+    "AR 그린 리딩: 등고선·능선이 카메라가 비추는 쪽을 따라 움직여요 (화면의 홀을 누르면 그 자리에 고정)",
+    "홀에 고정한 뒤 다른 쪽을 비추면 홀이 있는 방향을 화살표로 알려 줘요",
+    "새 단추 [실제 굴곡에 맞춰 보기]: 카메라가 그린·사물 표면을 재서 등고선·능선·골을 표면에 붙여 그려요 (깊이 측정이 되는 폰)",
+    "능선이 톱니처럼 꺾이던 것과 안내가 숫자를 가리던 것을 고쳤어요"
+   ]
+  },
+  {
    "version": "1.0.76",
    "code": 77,
    "date": "2026-11-22T09:03:14.426Z",
@@ -998,6 +1013,6 @@
    ]
   }
  ],
- "latest": "1.0.76",
- "updatedAt": "2026-11-22T09:03:19.335Z"
+ "latest": "1.0.77",
+ "updatedAt": "2026-12-31T23:17:56.224Z"
 }
