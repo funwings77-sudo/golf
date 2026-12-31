@@ -761,6 +761,8 @@ html.msheet-on .m-map .leaflet-top { top: max(env(safe-area-inset-top), var(--cu
 .gp-more { flex: none; width: 34px; font-size: 16px; }
 .gp-less { display: block; margin: 0 0 3px auto; padding: 3px 10px; font-size: 12px; }
 .gar-tool { flex: none; display: inline-flex; align-items: center; gap: 5px; min-height: 38px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,.25); background: rgba(255,255,255,.12); color: #fff; font-weight: 800; font-size: 13px; cursor: pointer; }
+.gar-real { width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; margin-bottom: 8px; padding: 8px 12px; border: 0; border-radius: 14px; background: #c8f169; color: #14241c; font-weight: 900; font-size: 15px; text-align: left; pointer-events: auto; cursor: pointer; }
+.gar-real[hidden] { display: none; } .gar-real small { display: block; font-size: 11px; font-weight: 700; opacity: .75; } .gar-real .ic { width: 22px; height: 22px; }
 .gar-tool .ic { width: 18px; height: 18px; } .gar-tool.on { background: #c8f169; color: #14241c; border-color: #c8f169; }
 .gar-pan { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; max-height: 52%; display: flex; flex-direction: column; background: rgba(14,20,16,.9); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border-radius: 20px 20px 0 0; color: #fff; padding-bottom: env(safe-area-inset-bottom); box-shadow: 0 -8px 24px rgba(0,0,0,.4); }
 .gar-pan-h { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 14px 4px; border: 0; background: none; color: #fff; font-weight: 900; font-size: 14px; cursor: pointer; position: relative; }

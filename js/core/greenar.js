@@ -86,6 +86,13 @@ export function resamplePath(path, step = 0.25) {
   return out;
 }
 
+// 그린의 '앞'(공→홀) 방위: 홀에 고정하기 전에는 카메라가 비추는 쪽을 그대로 따라감 → 등고선·능선·흐름이 늘 화면 안에
+//  axis: cameraAxis() 결과 · 거의 바로 아래·위를 보면(75° 넘게) 방위가 튀므로 직전 값을 유지
+export function greenBearing(prev, axis, lock = null) {
+  if (lock != null) return lock;
+  return prev == null || Math.abs(axis.pitch) < 75 ? axis.bearing : prev;
+}
+
 // 오르막/내리막 판정 (홀 − 공 높이차)
 export function slopeVerdict(dh, D) {
   const pct = D > 0 ? dh / D * 100 : 0;
@@ -104,8 +111,8 @@ export function fallLine(surf, frame, p) {
 // ---------- 🗺️ 그린 굴곡 표현 (측량·지도에서 오래 써 온 일반 기법: 등고선 · 능선/골 · 단면) ----------
 // 시야 좌표의 부채꼴(내 앞 ±spanDeg, 0.3~rMax m) 안을 격자로 나눠 높이를 재고 → 같은 높이 선(마칭 스퀘어)
 //  interval: 선 간격(m, 기본 2cm) · major: 굵은 선 간격(기본 10cm) · 높이는 내 발(h0) 기준
-export function contours(surf, frame, inside, { rMax, spanDeg = 42, cell = 0.15, interval = 0.02, major = 0.1 } = {}) {
-  const span = spanDeg * Math.PI / 180, xMax = rMax * Math.sin(span), y0 = 0.3;
+export function contours(surf, frame, inside, { rMax, spanDeg = 42, halfW = null, cell = 0.15, interval = 0.02, major = 0.1 } = {}) {
+  const span = (halfW != null ? 90 : spanDeg) * Math.PI / 180, xMax = halfW ?? rMax * Math.sin(span), y0 = 0.3; // halfW: 부채꼴 대신 좌우 폭(m)으로
   const nx = Math.ceil(2 * xMax / cell) + 1, ny = Math.ceil((rMax - y0) / cell) + 1;
   const h0 = surf.height(...xy(frame.toSurf({ x: 0, y: 0 })));
   const H = new Float32Array(nx * ny), ok = new Uint8Array(nx * ny);
@@ -134,6 +141,15 @@ export function contours(surf, frame, inside, { rMax, spanDeg = 42, cell = 0.15,
     if (segs.length) lines.push({ level: lv, major: mj, segs });
   }
   return { lines, lo, hi, h0 };
+}
+
+// 등고선 선분들 → 이어진 줄 [[{x,y,z}…]…] (AR 화면에 보낼 양을 줄이고 매끈하게)
+export function joinSegs(segs) {
+  const key = p => `${Math.round(p.x * 1e4)},${Math.round(p.y * 1e4)}`, at = new Map(), used = new Set(), out = [];
+  segs.forEach((s, i) => s.forEach(p => { const k = key(p); at.has(k) ? at.get(k).push(i) : at.set(k, [i]); }));
+  const grow = (line, end) => { for (;;) { const p = end ? line[line.length - 1] : line[0], i = at.get(key(p)).find(j => !used.has(j)); if (i == null) return; used.add(i); const q = key(segs[i][0]) === key(p) ? segs[i][1] : segs[i][0]; end ? line.push(q) : line.unshift(q); } };
+  segs.forEach((s, i) => { if (used.has(i)) return; used.add(i); const line = [...s]; grow(line, true); grow(line, false); out.push(line); });
+  return out;
 }
 
 // 능선(볼록하게 솟은 줄 · 공이 갈라지는 곳)과 골(오목한 줄 · 공이 모이는 곳)
@@ -167,7 +183,12 @@ export function ridgeLines(surf, frame, inside, { rMax, half = 4, dy = 0.25, dx 
         for (const step of [1, 2]) { for (const q of byY.get(Math.round(cur.y / dy) + step) || []) if (!used.has(q) && Math.abs(q.x - cur.x) <= 0.6 && (!nxt || Math.abs(q.x - cur.x) < Math.abs(nxt.x - cur.x))) nxt = q; if (nxt) break; }
         if (!nxt) break; used.add(nxt); line.push(nxt); cur = nxt;
       }
-      if (line.length >= 4) lines.push({ kind, pts: line.map(({ x, y, z }) => ({ x, y, z })) });
+      if (line.length < 4) continue;
+      // 격자 칸(dx)마다 고른 점이라 톱니처럼 꺾임 → 앞뒤 3점 평균으로 펴고, 높이는 그 자리 표면에서 다시 읽음 (선이 표면에 붙게)
+      lines.push({ kind, pts: line.map((p, i) => {
+        const w = Math.min(3, i, line.length - 1 - i); let x = 0, y = 0; for (let q = i - w; q <= i + w; q++) { x += line[q].x; y += line[q].y; }
+        x /= 2 * w + 1; y /= 2 * w + 1; const s = frame.toSurf({ x, y }); return { x, y, z: surf.height(s.x, s.y) - h0 };
+      }) });
     }
     return lines;
   };

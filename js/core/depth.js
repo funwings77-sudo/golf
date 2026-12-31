@@ -5,6 +5,9 @@
 //  여기서는 점들을 퍼팅 엔진이 쓰는 높이 지도 { x0, y0, dx, nx, ny, h } 로 바꿈
 //   로컬 좌표: 공 = (0,0), +y = 홀 쪽(수평), +x = 오른쪽, 높이 = 공 기준 (m)
 
+import { lineFrame, contours, ridgeLines, joinSegs } from './greenar.js';
+import { gridSurface } from '../physics/putt.js';
+
 const plugin = () => globalThis.window?.Capacitor?.Plugins?.PinpointDepth || null;
 const native = () => !!globalThis.window?.Capacitor?.isNativePlatform?.();
 
@@ -199,16 +202,24 @@ export async function liveDepth({ mode = 'green', onScan }) {
 }
 export async function sendOverlay(ov) { try { await plugin()?.overlay(ov); } catch {} }
 
-// 그린 AR 선: 높이 지도 격자(0.5m) · 경사 화살표(1m마다, 내리막 쪽) · 퍼팅 길 · 조준점 · 홀·공 · 홀 둘레 1m 거리 원
+// 그린 AR 선: 실제 표면의 등고선(2cm)·능선·골 · 높이 지도 격자(1m) · 경사 화살표(1m마다, 내리막 쪽) · 퍼팅 길 · 조준점 · 홀·공 · 홀 둘레 1m 거리 원
 //  좌표 = 공 기준 (x 오른쪽 · y 홀 쪽 · z 위, m) — processScan 격자와 같은 좌표
 export function greenOverlay(scan, result = null, { info = '' } = {}) {
   const g = scan.grid, H = (x, y) => { const i = Math.round((x - g.x0) / g.dx), j = Math.round((y - g.y0) / g.dx); return g.h[Math.max(0, Math.min(g.ny - 1, j)) * g.nx + Math.max(0, Math.min(g.nx - 1, i))] ?? 0; };
   const lines = [], labels = [], up = 0.006; // 땅 위로 6mm (선이 땅에 묻히지 않게)
   const W = Math.min(-g.x0, 2.5), y0 = Math.max(g.y0, -0.8), y1 = Math.min(g.y0 + (g.ny - 1) * g.dx, scan.D + 1.2);
   const seg = pts => pts.flatMap(([x, y]) => [x, y, H(x, y) + up]);
-  // 격자: 홀 방향 줄 0.5m마다 · 가로줄 0.5m마다 (1m는 진하게)
-  for (let x = -W; x <= W + 1e-6; x += 0.5) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, Math.abs(x % 1) < 0.01 ? 0.55 : 0.3], w: Math.abs(x % 1) < 0.01 ? 1.6 : 1 }); }
-  for (let y = Math.ceil(y0 * 2) / 2; y <= y1 + 1e-6; y += 0.5) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, Math.abs(y % 1) < 0.01 ? 0.55 : 0.3], w: Math.abs(y % 1) < 0.01 ? 1.6 : 1, dash: Math.abs(y % 1) >= 0.01 }); }
+  // 🗺️ 잰 표면의 굴곡: 등고선(낮음 파랑 → 높음 주황, 10cm마다 굵게) · 능선(노랑)·골(진한 파랑)
+  const surf = gridSurface(g), back = 1, fr = lineFrame({ x: 0, y: 0 }, { x: 0, y: scan.D }, back), box = p => p.x >= -W && p.x <= W && p.y >= y0 && p.y <= y1, flat = pts => pts.flatMap(q => [q.x, q.y - back, surf.height(q.x, q.y - back) + up]);
+  const topo = contours(surf, fr, box, { rMax: y1 + back + W, halfW: W }), sp = Math.max(0.01, topo.hi - topo.lo);
+  for (const L of topo.lines) { const t = (L.level - topo.lo) / sp, q = t < 0.5 ? t * 2 : t * 2 - 1, c = t < 0.5 ? [88 + 167 * q, 180 + 75 * q, 255] : [255, 255 - 96 * q, 255 - 188 * q]; for (const pts of joinSegs(L.segs)) if (pts.length > 2) lines.push({ p: flat(pts), c: [...c.map(Math.round), 0.95], w: L.major ? 2.8 : 1.7 }); }
+  for (const r of ridgeLines(surf, fr, box, { rMax: y1 + back, half: W, h0: 0 })) {
+    const on = r.kind === 'ridge', m = r.pts[r.pts.length >> 1]; lines.push({ p: flat(r.pts), c: on ? [255, 224, 102, 1] : [47, 107, 255, 1], w: 3.4 });
+    labels.push({ p: [m.x, m.y - back, surf.height(m.x, m.y - back) + 0.04], t: on ? '능선' : '골', c: on ? [138, 106, 0, 0.9] : [31, 95, 159, 0.9] });
+  }
+  // 격자: 1m마다 옅게 (거리 가늠용)
+  for (let x = -Math.floor(W); x <= W + 1e-6; x += 1) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, 0.35], w: 1 }); }
+  for (let y = Math.ceil(y0); y <= y1 + 1e-6; y += 1) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, 0.35], w: 1 }); }
   // 경사 화살표: 1m마다 내리막 쪽으로, 길이 ∝ 경사 (2% = 25cm)
   for (let x = -Math.floor(W); x <= Math.floor(W); x += 1) for (let y = Math.ceil(y0); y <= y1; y += 1) {
     const gx = (H(x + 0.25, y) - H(x - 0.25, y)) / 0.5, gy = (H(x, y + 0.25) - H(x, y - 0.25)) / 0.5, m = Math.hypot(gx, gy);

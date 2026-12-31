@@ -9,7 +9,7 @@ import { S, save, allowed, activeHole, activeCourse, currentMode, FEATURE_NAMES 
 import { distance, toLocal, toRad } from '../core/geo.js';
 import { Sensors, sampleTilt, startSteps, onOrientation, startOrientation, vibrate, speak } from '../core/sensors.js';
 import { smoothAngle, rotationMatrix, project, focalPx, cameraAxis, unproject, groundHit } from '../core/arproj.js';
-import { lineFrame, distanceRings, SlopeFlow, resamplePath, slopeVerdict, fallLine, contours, ridgeLines, lineProfile, slopeHue } from '../core/greenar.js';
+import { lineFrame, distanceRings, SlopeFlow, resamplePath, slopeVerdict, fallLine, contours, ridgeLines, lineProfile, slopeHue, greenBearing } from '../core/greenar.js';
 import { muFromStimp, buildSurface, fitQuadFromGradients, fitGridFromGradients, shapeGrid, windSlope, optimizePutt, backswingCm, CUP_W } from '../physics/putt.js';
 import { openCamera, GroundProjector, coverTransform, zoomed, attachZoom } from '../core/camera.js';
 import { drawGreen, makeView } from './greencanvas.js';
@@ -22,6 +22,7 @@ const STAND_BACK = 0.6; // 공 뒤에 서는 거리 (m)
 const PREVIEW_D = 8; // 거리를 재기 전 카메라 화면에 그린 굴곡을 미리 그릴 임시 거리 (m)
 let depth = null; // 깊이 카메라 (LiDAR · ARCore) 쓸 수 있나
 let liveSend = null; // 🔴 실시간 AR 선이 열려 있으면: 퍼팅 계산이 끝날 때마다 선을 다시 보냄
+let arLock = null; // 🔒 AR에서 홀을 눌러 고정한 그린의 '앞' 방위(°) · null = 카메라를 따라감 (설정을 바꿔 다시 그려도 유지, AR을 나가면 풀림)
 let el_, App_, G, worker = null, reqId = 0, camStop = null, arT = null, unOri = null, metroOn = false;
 
 function loadG() {
@@ -34,7 +35,7 @@ function saveG() { try { const { result, ...rest } = G; sessionStorage.setItem('
 
 export default {
   mount(el, App) {
-    el_ = el; App_ = App; G = loadG();
+    el_ = el; App_ = App; G = loadG(); arLock = null;
     // 📷 그린에 들어오면 늘 '직접 재기 + ③ 카메라로 보기'가 먼저 (대회 모드는 퍼팅 라인 금지라 ① 재기)
     //   예외: 계산 화면을 열려고 누른 곳은 #/green?measure(① 재기) · #/green?map(② 그린 지도)
     const want = (location.hash.match(/\?(?:.*&)?(ar|measure|map)\b/) || [])[1];
@@ -59,7 +60,7 @@ export default {
   },
   unmount() { stopAR(); mapSheetPage(false); metronome(false); metroOn = false; saveG(); },
   // 아래 메뉴 '그린': 이미 그린 화면이면 다시 불러오지 않고 바로 AR 그린 리딩
-  openAR() { if (G.tab !== 'ar') G.prevTab = G.tab; G.src = bestSrc(G, activeHole()); G.tab = 'ar'; G.arMode = null; G.result = null; saveG(); render(); }, // 메뉴 '그린'도 직접 재기 + 카메라
+  openAR() { arLock = null; if (G.tab !== 'ar') G.prevTab = G.tab; G.src = bestSrc(G, activeHole()); G.tab = 'ar'; G.arMode = null; G.result = null; saveG(); render(); }, // 메뉴 '그린'도 직접 재기 + 카메라
   onHole() { G.holeN = null; this.mount(el_, App_); },
 };
 
@@ -181,6 +182,7 @@ function confidence(geo) {
 // ---------- 렌더 ----------
 function render() {
   stopAR();
+  if (G.tab !== 'ar') arLock = null;
   const hole = activeHole(), mode = currentMode();
   const canSlope = allowed('greenSlope'), canLine = allowed('puttLine');
   const gridName = hole?.greenGrid ? (hole.greenGrid.source || '사전 측량 그린') : null;
@@ -552,16 +554,16 @@ function arTab(body, canLine) {
   body.innerHTML = `<div class="cam gar-full" id="cam"><video autoplay playsinline muted></video><canvas id="arcv"></canvas>
       <div class="hud top" id="arHud"><button class="gar-x" id="arClose" data-back aria-label="닫기">✕</button><b>${distMode ? '카메라로 거리 재기' : 'AR 그린 리딩'}</b><div class="sub" id="arMsg"></div></div>
       <button class="cam-zoom" id="arZoom" aria-label="화면 확대">1×</button>
-      <div class="hud bottom"><div class="row">${distMode ? '' : `<button class="gar-tool" id="arSet" aria-label="그린 설정 열기" aria-expanded="false">${icon('sliders')}<span>설정</span></button>`}<button class="btn small" id="arCal">${distMode ? '취소' : '🎯 홀컵 탭으로 보정'}</button><span class="sub grow" id="arInfo"></span></div></div>
+      <div class="hud bottom">${distMode || !canSlope ? '' : `<button class="gar-real" id="arReal" hidden>${icon('ruler')}<span>실제 굴곡에 맞춰 보기<small>카메라가 그린·사물 표면을 재서 선을 붙여요</small></span></button>`}<div class="row">${distMode ? '' : `<button class="gar-tool" id="arSet" aria-label="그린 설정 열기" aria-expanded="false">${icon('sliders')}<span>설정</span></button>`}<button class="btn small" id="arCal">${distMode ? '취소' : '🎯 홀컵 탭으로 보정'}</button><span class="sub grow" id="arInfo"></span></div></div>
       ${distMode ? '' : `<section class="gar-pan" id="arPan" hidden aria-label="그린 설정">${arPanelHTML(geo)}</section>`}</div>
-    <p class="sub">${easy() ? `공 뒤에 서서 휴대폰을 눈높이로 들고 홀 쪽을 비춰요. 화면의 홀을 한 번 누르면 더 정확해져요.<br>흰 줄 = 1m마다 거리 · 흘러가는 줄 = 공이 굴러 내려가는 쪽 · 초록 점 = 공이 갈 길` : `공 뒤 ${STAND_BACK}m에 서서 휴대폰을 눈높이(${S.settings.eyeHeight}m, 설정에서 변경)로 들고 홀 쪽을 비추세요. 흰 링 = 내 위치에서 1m 간격 거리(지형 높이 따라 휨), 흐르는 흰 줄 = 물이 흘러가는(공이 휘는) 방향, 초록 점선 = 퍼팅 라인. LiDAR 없이 카메라 높이·기울기로 지면을 투영하는 근사 AR이며, 화면의 홀컵을 한 번 탭하면 각도가 보정됩니다.`}</p>`;
+    <p class="sub">${easy() ? `공 뒤에 서서 휴대폰을 눈높이로 들고 홀 쪽을 비춰요. 선은 카메라를 따라 움직이고, 화면의 홀을 누르면 그 자리에 고정돼요.<br>흰 줄 = 1m마다 거리 · 흘러가는 줄 = 공이 굴러 내려가는 쪽 · 초록 점 = 공이 갈 길` : `공 뒤 ${STAND_BACK}m에 서서 휴대폰을 눈높이(${S.settings.eyeHeight}m, 설정에서 변경)로 들고 홀 쪽을 비추세요. 흰 링 = 내 위치에서 1m 간격 거리(지형 높이 따라 휨), 흐르는 흰 줄 = 물이 흘러가는(공이 휘는) 방향, 초록 점선 = 퍼팅 라인. LiDAR 없이 카메라 높이·기울기로 지면을 투영하는 근사 AR이며, 홀컵을 탭하기 전에는 카메라 방향을 따라 움직이고, 탭하면 그 자리에 고정됩니다.`}</p>`;
   const video = $('#cam video'), cv = $('#arcv'), msg = $('#arMsg'), info = $('#arInfo');
   const zoom = attachZoom($('#cam'), video, $('#arZoom')); // 🔍 두 손가락·버튼으로 확대 (선도 같은 배율로)
   const proj = new GroundProjector({ height: S.settings.eyeHeight, vfovDeg: S.settings.cameraVFov });
   let cal = null, head = null, head0 = null; // (옛 값: 안 씀)
   // 📐 정밀 자세: 회전행렬(나침반 α · 앞뒤 β · 좌우 γ) → 그린 좌표(x 오른쪽 · y 앞 · z 위)를 화면에 투영
-  //  그린의 '앞' 방위 b0 = AR을 켰을 때 카메라가 비춘 방위 (그래서 비추는 곳에 그린이 놓임) · 홀을 누르면 정확히 맞춤
-  let pa = null, pb = null, pg = null, b0 = null, calibrating = false, Rm = null, popt = null, tapPt = null, calGap = null;
+  //  그린의 '앞' 방위 b0 = 홀을 누르기 전에는 카메라가 비추는 방위를 계속 따라감 · 홀을 누르면(arLock) 그 자리에 고정
+  let pa = null, pb = null, pg = null, b0 = arLock, Rm = null, popt = null, tapPt = null, calGap = null;
   const eyeH = S.settings.eyeHeight || 1.55;
   const toWorld = q => { const r = b0 * Math.PI / 180, c = Math.cos(r), sn = Math.sin(r), x = q.x, y = q.y; return { x: x * c + y * sn, y: -x * sn + y * c, z: (q.z || 0) - eyeH }; };
   const toLocalG = e => { const r = b0 * Math.PI / 180, c = Math.cos(r), sn = Math.sin(r); return { x: e.x * c - e.y * sn, y: e.x * sn + e.y * c }; };
@@ -581,30 +583,37 @@ function arTab(body, canLine) {
   const fall = canSlope && scene ? fallLine(surf, frame, geo.ball) : null;
   let dots = null, dotsFor = null, t0 = performance.now(), last = t0;
 
+  const calBtn = () => { if (!distMode) $('#arCal').textContent = arLock == null ? '🎯 홀컵 탭으로 고정' : '📷 카메라 따라가기'; };
+  calBtn();
   if (distMode) msg.textContent = '화면에서 홀컵을 탭하세요 (휴대폰 기울기로 거리 계산)';
   else if (!canLine) msg.textContent = '대회 모드: 퍼팅 길은 규칙상 보여 줄 수 없어요';
   else if (needD) msg.innerHTML = `👆 <b>화면의 홀컵을 누르면</b> 거리를 재고 안내선을 바로 그려요${canSlope && !topo?.lines.length && !ridges.length ? '<br><small>경사를 아직 안 재서 평평하게 보여요 · ✕ → ① 재기의 <b>기울기 재기</b>(휴대폰을 그린에 눕혀 2초)를 하면 등고선·능선이 바로 나와요</small>' : ' <small>(⚙ 설정에서 숫자로 넣어도 돼요)</small>'}`;
   else if (geo.D < 0.3) msg.textContent = '먼저 측정 탭에서 거리를 입력하세요';
-  else msg.textContent = '홀 쪽을 비추고, 화면의 홀을 한 번 누르면 정확해져요';
+  else msg.textContent = arLock == null ? '카메라를 따라가요 · 홀을 누르면 고정돼요' : '✅ 홀에 고정했어요';
+  let waitMsg = null; // 방향 센서를 기다리는 동안 덮어쓴 안내 (센서가 오면 되돌림)
   // 결과가 없으면 바로 계산 (영상처럼 비추자마자 라인이 보이도록)
   if (!distMode && canLine && !needD && geo.D >= 0.3 && !G.result) compute();
 
   $('#arClose').onclick = () => { G.tab = G.arMode === 'distance' ? 'measure' : (G.prevTab || 'measure'); G.arMode = null; saveG(); render(); };
   if (!distMode) bindArPanel(geo);
-  $('#arCal').onclick = () => { if (distMode) { G.arMode = null; G.tab = 'measure'; render(); } else { calibrating = true; msg.textContent = '👆 화면에서 진짜 홀컵을 누르세요'; } };
+  $('#arCal').onclick = () => { if (distMode) { G.arMode = null; G.tab = 'measure'; render(); } else if (arLock == null) msg.textContent = '👆 화면에서 진짜 홀컵을 누르세요';
+    else { arLock = null; tapPt = null; calGap = null; calBtn(); msg.textContent = '카메라를 따라가요 · 홀을 누르면 고정돼요'; } };
+  // 📏 이 화면의 선은 잰 기울기로 계산한 것 → 깊이 카메라가 되는 폰이면 실제 표면에 붙는 AR로 바로 갈 수 있게
+  const real = $('#arReal'); if (real) depthInfo().then(d => { depth = d; real.hidden = !d.ok; }); // 깊이를 못 쓰는 폰·웹에서는 숨김
+  if (real) real.onclick = () => { stopAR(); G.prevTab = 'measure'; G.tab = 'measure'; saveG(); render(); runDepth(true); };
   openCamera(video).then(stop => { camStop = stop; loop(); }).catch(e => { msg.textContent = '카메라를 열 수 없습니다: ' + e.message + ' (HTTPS·권한 확인)'; });
   cv.onclick = e => {
     if (!Rm || !popt) return toast('방향 센서를 기다리는 중이에요');
     const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
     const v = unproject(Rm, x, y, popt), gh = groundHit(v, { eye: eyeH });
     if (!isFinite(gh.h)) return toast('수평선 아래(땅)를 눌러 주세요');
-    if (distMode || needD) { G.lineBrg = gh.bearing; addDist(Math.max(0.3, gh.h - STAND_BACK), 'camera', { sd: gh.err }); const back = needD || G.distBack === 'ar'; G.arMode = null; G.distBack = null; G.tab = back ? 'ar' : 'measure'; G.result = null; saveG(); vibrate(50); toast(`거리 ${G.D.toFixed(2)}m (±${gh.err.toFixed(2)}m)${back ? ' · 안내선을 그려요' : ''}`); render(); return; } // AR에서 쟀으면 AR에 그대로
-    if (calibrating) {
+    if (distMode || needD) { G.lineBrg = arLock = gh.bearing; addDist(Math.max(0.3, gh.h - STAND_BACK), 'camera', { sd: gh.err }); const back = needD || G.distBack === 'ar'; G.arMode = null; G.distBack = null; G.tab = back ? 'ar' : 'measure'; G.result = null; saveG(); vibrate(50); toast(`거리 ${G.D.toFixed(2)}m (±${gh.err.toFixed(2)}m)${back ? ' · 안내선을 그려요' : ''}`); render(); return; } // AR에서 쟀으면 AR에 그대로
+    if (arLock == null) {
       // 누른 곳 = 진짜 홀: 그린의 '앞' 방위를 돌려 홀이 그 방향에 오게, 카메라가 본 거리와 입력 거리 차이도 알려 줌
       const hv = frame.toView(geo.hole), want = Math.atan2(hv.x, hv.y) * 180 / Math.PI;
-      b0 = (gh.bearing - want + 360) % 360; calibrating = false; if (geo.kind === 'onsite') G.lineBrg = gh.bearing;
+      b0 = arLock = (gh.bearing - want + 360) % 360; calBtn(); if (geo.kind === 'onsite') G.lineBrg = gh.bearing;
       calGap = gh.h - Math.hypot(hv.x, hv.y);
-      vibrate(40); msg.textContent = `✅ 홀에 맞췄어요 · 카메라가 본 거리와 ${calGap >= 0 ? '+' : ''}${(calGap * 100).toFixed(0)}cm 차이`;
+      vibrate(40); msg.textContent = `✅ 홀에 고정했어요 · 카메라가 본 거리와 ${calGap >= 0 ? '+' : ''}${(calGap * 100).toFixed(0)}cm 차이`;
       return;
     }
     // 아무 곳이나: 그 점의 그린 좌표 → 공·홀에서 거리 (1cm)
@@ -624,12 +633,13 @@ function arTab(body, canLine) {
     if (al != null && Sensors.beta != null) {
       pa = smoothAngle(pa, al, 0.25); pb = pb == null ? Sensors.beta : pb + (Sensors.beta - pb) * 0.3; pg = pg == null ? Sensors.gamma : pg + (Sensors.gamma - pg) * 0.3;
       Rm = rotationMatrix(pa, pb, pg || 0);
-      if (b0 == null) b0 = cameraAxis(Rm).bearing; // 켰을 때 비춘 쪽 = 홀 쪽
+      b0 = greenBearing(b0, cameraAxis(Rm), arLock);
     }
     const W0 = cv.clientWidth, so = (screen.orientation && screen.orientation.angle) || 0;
     const f = focalPx(S.settings.cameraVFov || 63, T.vh) * T.s * k;
     popt = { f: focalPx(S.settings.cameraVFov || 63, T.vh) * T.s, cx: T.ox + T.vw * T.s / 2, cy: T.oy + T.vh * T.s / 2, screenAngle: so };
-    if (!distMode && scene && !Rm) msg.textContent = '🧭 방향 센서를 기다려요…';
+    if (!distMode && scene && !Rm && waitMsg == null) { waitMsg = msg.innerHTML; msg.textContent = '🧭 방향 센서를 기다려요…'; }
+    if (Rm && waitMsg != null) { msg.innerHTML = waitMsg; waitMsg = null; }
     if (!distMode && scene && Rm) {
       const P = q => { const pp = project(Rm, toWorld(q), popt); return pp.visible ? { x: pp.x * k, y: pp.y * k, d: pp.depth } : null; };
       void W0;
@@ -692,6 +702,17 @@ function arTab(body, canLine) {
         ctx.fillText(txt, bx + 10 * k, by + 19 * k);
       }
 
+      // ③-2 홀에 고정한 뒤 다른 쪽을 비추면: 홀이 있는 쪽 화살표
+      if (arLock != null && !needD && (!hp || hp.x < 0 || hp.x > cv.width)) {
+        const rel = ((b0 + Math.atan2(hv.x, hv.y) * 180 / Math.PI - cameraAxis(Rm).bearing + 540) % 360) - 180;
+        if (Math.abs(rel) > 10) {
+          const t = rel < 0 ? `← 홀은 왼쪽 ${Math.round(-rel)}°` : `홀은 오른쪽 ${Math.round(rel)}° →`;
+          ctx.font = `800 ${15 * k}px system-ui, sans-serif`;
+          const w = ctx.measureText(t).width + 22 * k, x = rel < 0 ? 10 * k : cv.width - w - 10 * k, y = cv.height / 2;
+          ctx.fillStyle = 'rgba(0,0,0,.65)'; roundRect(ctx, x, y - 18 * k, w, 36 * k, 10 * k); ctx.fill(); ctx.fillStyle = '#ffe27a'; ctx.fillText(t, x + 11 * k, y + 5 * k);
+        }
+      }
+
       // ④ 퍼팅 라인: 초록 점선 + 출발 방향 실선 + 굴러가는 공 미리보기
       const r = G.result, showLine = r && canLine && r.conf >= 0.4 && !(currentMode() === 'practice' && G.training && !G.revealed);
       if (showLine) {
@@ -722,7 +743,7 @@ function arTab(body, canLine) {
       if (bp) { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 2 * k; ctx.beginPath(); ctx.arc(bp.x, bp.y, clamp(0.06 * f / bp.d, 5 * k, 16 * k), 0, 7); ctx.stroke(); }
 
       // ⑤ 오르막/내리막 배지(오른쪽 위) + 물 흐름 나침반(왼쪽 위)
-      const top = 168 * k; // 위 정밀 숫자 판 아래
+      const top = (loop._top || 168) * k; // 위 정밀 숫자 판 바로 아래 (노치·누른 곳 줄만큼 내려감)
       if (verdict) {
         const t1 = verdict.en, t2 = verdict.en === 'FLAT' ? verdict.ko : `${verdict.ko} ${Math.abs(verdict.dh * 100).toFixed(0)}cm`;
         ctx.font = `800 ${20 * k}px system-ui, sans-serif`; const w1 = ctx.measureText(t1).width;
@@ -746,7 +767,7 @@ function arTab(body, canLine) {
         const tp = P({ x: tapPt.x, y: tapPt.y, z: zOf(frame.toSurf(tapPt)) || 0 });
         if (tp) { ctx.fillStyle = '#ffc83d'; ctx.beginPath(); ctx.arc(tp.x, tp.y, 6 * k, 0, 7); ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5 * k; ctx.stroke(); }
       }
-      if (now - (loop._pT || 0) > 200) { loop._pT = now; precise(); }
+      if (now - (loop._pT || 0) > 200) { loop._pT = now; precise(); loop._top = prec.offsetTop + prec.offsetHeight + 8; }
     }
     arT = requestAnimationFrame(loop);
   }

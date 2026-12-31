@@ -51,6 +51,8 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.lang.ref.WeakReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -85,9 +87,11 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     // 🔴 실시간 AR 선: 앱(JS)이 보낸 선(공 기준 로컬 좌표)을 실제 세계 좌표로 바꿔 고정 · 깊이 영상으로 사물 뒤는 숨김
     static WeakReference<DepthActivity> current = new WeakReference<>(null);
     private boolean live = false; private String mode = "green";
-    private volatile float[][] ovW;      // 선마다 세계 좌표 [x,y,z,…]
-    private volatile int[] ovC; private volatile float[] ovWd; private volatile boolean[] ovDash;
-    private volatile float[][] lbW; private volatile String[] lbT; private volatile int[] lbC;
+    private volatile SurfaceLines.Lines ov; // 앱이 보낸 선 (세계 좌표)
+    // 🗺️ 찍기 전·비추는 동안: 깊이 영상에서 바로 뽑은 실제 표면의 등고선·능선·격자 (대회 모드(scan=false)·측량에서는 안 그림)
+    private final SurfaceLines surface = new SurfaceLines();
+    private volatile SurfaceLines.Lines surfLines; private long surfAt = 0, depthTs = 0;
+    private final ExecutorService surfPool = Executors.newSingleThreadExecutor(); private volatile boolean surfBusy = false; // 계산은 따로 → 카메라 화면이 안 끊김
     private volatile String ovInfo = "";
     private short[] dbuf; private int dW, dH;
     private volatile int pendingTap = -1;     // 찍기 요청 (0 공 · 1 홀)
@@ -121,7 +125,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         glView.setRenderer(this);
         glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         root.addView(glView, new FrameLayout.LayoutParams(-1, -1));
-        overlay = new Overlay(this); overlay.owner = this;
+        overlay = new Overlay(this);
         root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
 
         // 위: 큰 안내 · 아래: 큰 버튼 하나 + 보조 버튼
@@ -155,7 +159,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 case 0:
                     title.setText(survey ? "① 그린 앞 끝을 찍어요" : "① 공을 찍어요");
                     if ("lie".equals(mode)) { title.setText("① 공을 찍어요"); }
-                    hint.setText(survey ? "페어웨이 쪽 그린 끝(관리자 지도의 '그린 앞')에 ＋를 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." : "공 뒤에 서서 화면 가운데 ＋를 공에 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요.");
+                    hint.setText(survey ? "페어웨이 쪽 그린 끝(관리자 지도의 '그린 앞')에 ＋를 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." : "공 뒤에 서서 화면 가운데 ＋를 공에 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." + (scanWanted && depthOn ? "\n노란 선 = 능선 · 파란 선 = 골 · 가는 줄 = 등고선" : ""));
                     mainBtn.setText(survey ? "📍  앞 끝 찍기" : "⚪  공 찍기"); sideBtn.setText("그만하기"); break;
                 case 1:
                     title.setText(survey ? "② 그린 뒤 끝을 찍어요" : "② 홀(컵)을 찍어요");
@@ -182,7 +186,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     private void onMain() {
         if (step == 4) { // 다시 재기: 같은 AR 세션에서 처음부터
             if (ballA != null) ballA.detach(); if (holeA != null) holeA.detach(); ballA = holeA = null;
-            ovW = null; lbW = null; ovInfo = ""; nPts = 0; scanFrames = 0; finishReq = false; step = 0; showStep(); return;
+            ov = null; ovInfo = ""; nPts = 0; scanFrames = 0; finishReq = false; step = 0; showStep(); return;
         }
         if (step == 0) pendingTap = 0;
         else if (step == 1) pendingTap = 1;
@@ -224,6 +228,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         try { session.resume(); } catch (Exception e) { fail("카메라를 열지 못했어요: " + e.getMessage()); return; }
         glView.onResume();
         geometryChanged = true;
+        if (step == 0) showStep(); // 깊이를 쓸 수 있는지 알게 된 뒤 안내를 다시
     }
 
     @Override
@@ -235,6 +240,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        surfPool.shutdown();
         if (session != null) { session.close(); session = null; }
     }
 
@@ -322,7 +328,8 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 if (scanFrames >= scanTarget || nPts >= MAX_POINTS) finishReq = true;
             }
             if (finishReq && ballA != null && holeA != null && step != 3 && step != 4) { step = 3; showStep(); writeResult(); return; }
-            if (step == 4) liveFrame(frame, cam);
+            if (step == 4) { surfLines = null; liveFrame(frame, cam, ov); }
+            else if (step < 3 && scanWanted && !survey && depthOn) { if (tracking) surfaceFrame(frame, cam); liveFrame(frame, cam, tracking ? surfLines : null); }
             overlay.update(project(ballA), project(holeA), tracking, step);
         } catch (Throwable e) {
             // 카메라가 잠깐 끊기는 경우 등 → 다음 프레임에서 다시
@@ -408,7 +415,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 JSONObject o = B.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float x = (float) q.getDouble(0), y = (float) q.getDouble(1), z = (float) q.getDouble(2);
                 LW[i] = new float[]{b.tx() + x * rx + y * fx, b.ty() + z, b.tz() + x * rz + y * fz}; LT[i] = o.optString("t"); LC[i] = color(o.optJSONArray("c"), 0xE6000000);
             }
-            ovW = W; ovC = C; ovWd = Wd; ovDash = Ds; lbW = LW; lbT = LT; lbC = LC; ovInfo = d.optString("info", "");
+            ov = new SurfaceLines.Lines(W, C, Wd, Ds, LW, LT, LC); ovInfo = d.optString("info", "");
             showStep();
         } catch (Exception ignored) { }
     }
@@ -418,8 +425,9 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         return Color.argb(al, a.optInt(0), a.optInt(1), a.optInt(2));
     }
     // 매 화면: 세계 좌표 → 화면 · 카메라 기준 깊이와 깊이 영상(실제 사물까지 거리)을 비교해 사물 뒤면 숨김
-    private void liveFrame(Frame frame, Camera cam) {
-        float[][] W = ovW, LW = lbW; if (W == null) { overlay.setLive(null, null, null, null); return; }
+    private void liveFrame(Frame frame, Camera cam, SurfaceLines.Lines ln) {
+        if (ln == null) { overlay.setLive(null, null, null); return; }
+        float[][] W = ln.w, LW = ln.lw;
         if (depthOn && (frameNo++ % 2 == 0)) {
             Image img = null;
             try {
@@ -462,7 +470,27 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 }
             }
         }
-        overlay.setLive(scr, vis, W, LW);
+        overlay.setLive(scr, vis, ln);
+    }
+    // 새 깊이 영상이 올 때마다(최대 초당 8번) 표면 선을 다시 계산 · 그 사이에는 세계 좌표 그대로 투영해서 표면에 붙어 있음
+    private void surfaceFrame(Frame frame, Camera cam) {
+        long now = System.nanoTime(); if (surfBusy || now - surfAt < 120_000_000L) return;
+        Image img = null;
+        try {
+            img = frame.acquireDepthImage16Bits();
+            if (img.getTimestamp() == depthTs) return;
+            depthTs = img.getTimestamp(); surfAt = now;
+            int w = img.getWidth(), h = img.getHeight(); Image.Plane pl = img.getPlanes()[0];
+            ByteBuffer buf = pl.getBuffer().order(ByteOrder.nativeOrder()); int rs = pl.getRowStride(), ps = pl.getPixelStride();
+            final float[] dm = new float[w * h];
+            for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) dm[v * w + u] = (buf.getShort(v * rs + u * ps) & 0xFFFF) / 1000f;
+            CameraIntrinsics k = cam.getTextureIntrinsics(); float[] f = k.getFocalLength(), c = k.getPrincipalPoint(); int[] dim = k.getImageDimensions();
+            final float[] m = new float[16]; cam.getPose().toMatrix(m, 0);
+            final float fx = f[0] * w / dim[0], fy = f[1] * h / dim[1], cx = c[0] * w / dim[0], cy = c[1] * h / dim[1];
+            surfBusy = true;
+            surfPool.execute(() -> { try { surfLines = surface.compute(dm, w, h, fx, fy, cx, cy, m); } catch (RuntimeException ignored) { } finally { surfBusy = false; } });
+        } catch (Exception ignored) { // 깊이가 아직 준비 안 됨 (처음 몇 프레임)
+        } finally { if (img != null) img.close(); }
     }
 
     private void writeResult() {
@@ -567,13 +595,13 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             line.setColor(Color.parseColor("#FFD23F")); line.setStrokeWidth(8f);
         }
         void update(float[] b, float[] h, boolean tracking, int step) { this.b = b; this.h = h; this.tracking = tracking; this.step = step; postInvalidate(); }
-        private volatile float[] ls; private volatile boolean[] lv; private volatile float[][] lw, llw;
+        private static final class Live { final float[] s; final boolean[] v; final SurfaceLines.Lines l; Live(float[] s, boolean[] v, SurfaceLines.Lines l) { this.s = s; this.v = v; this.l = l; } }
+        private volatile Live live; // 점·보임·선을 한 묶음으로 (다른 스레드가 바꿔도 짝이 맞게)
         private final Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG), tp = new Paint(Paint.ANTI_ALIAS_FLAG), bg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        void setLive(float[] scr, boolean[] vis, float[][] w, float[][] lw2) { ls = scr; lv = vis; lw = w; llw = lw2; postInvalidate(); }
-        DepthActivity owner;
+        void setLive(float[] scr, boolean[] vis, SurfaceLines.Lines l) { live = l == null ? null : new Live(scr, vis, l); postInvalidate(); }
         private void drawLive(Canvas c) {
-            float[] S = ls; boolean[] V = lv; float[][] W = lw; DepthActivity o = owner; if (S == null || V == null || W == null || o == null) return;
-            int[] C = o.ovC; float[] Wd = o.ovWd; boolean[] Ds = o.ovDash; if (C == null) return;
+            Live o = live; if (o == null) return;
+            float[] S = o.s; boolean[] V = o.v; float[][] W = o.l.w; int[] C = o.l.c; float[] Wd = o.l.wd; boolean[] Ds = o.l.dash;
             lp.setStyle(Paint.Style.STROKE); lp.setStrokeCap(Paint.Cap.ROUND);
             int k = 0;
             for (int li = 0; li < W.length; li++) {
@@ -584,7 +612,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 k += n;
             }
             lp.setPathEffect(null);
-            String[] T = o.lbT; int[] LC = o.lbC; if (T == null) return;
+            String[] T = o.l.lt; int[] LC = o.l.lc;
             tp.setColor(Color.WHITE); tp.setTextSize(13 * getResources().getDisplayMetrics().density); tp.setFakeBoldText(true);
             for (int i = 0; i < T.length && k + i < V.length; i++) {
                 if (!V[k + i]) continue;
@@ -595,6 +623,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         }
         @Override protected void onDraw(Canvas c) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f, r = 34f;
+            if (step < 3) drawLive(c);
             if (step < 2) {
                 cross.setColor(tracking ? Color.WHITE : 0x88FFFFFF);
                 c.drawLine(cx - r, cy, cx + r, cy, cross); c.drawLine(cx, cy - r, cx, cy + r, cross);

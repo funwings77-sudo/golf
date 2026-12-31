@@ -1,7 +1,8 @@
 // AR 그린 굴곡 표현: 등고선 · 능선/골 · 단면
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lineFrame, contours, ridgeLines, lineProfile, slopeHue } from '../js/core/greenar.js';
+import { lineFrame, contours, ridgeLines, lineProfile, slopeHue, greenBearing } from '../js/core/greenar.js';
+import { rotationMatrix, cameraAxis, project } from '../js/core/arproj.js';
 import { shapeGrid, fitShapeAmplitude } from '../js/physics/putt.js';
 import { buildSurface, demoGreen, fitGridFromGradients, fitQuadFromGradients, gridSurface, windSlope } from '../js/physics/putt.js';
 
@@ -76,4 +77,16 @@ test('직접 재기 + 눈으로 본 모양: 2단 높이를 잰 기울기로 맞�
   // 단이 내려가면 크기가 음수 (홀 쪽이 낮음)
   const Pd = P.map(m => ({ ...m, gx: -m.gx, gy: -m.gy }));
   assert.ok(shapeGrid(Pd, 'tier', { at: 4 }, box, { dx: 0.3 }).a < -0.1);
+});
+
+test('AR 그린 방향: 고정 전에는 카메라를 따라가 늘 화면 가운데 · 홀에 고정하면 그대로', () => {
+  const opt = { f: 600, cx: 200, cy: 400 };
+  let b0 = null;
+  for (const alpha of [0, 40, 130, 220, 350]) {
+    const R = rotationMatrix(alpha, 70, 0), ax = cameraAxis(R); b0 = greenBearing(b0, ax);
+    const r = b0 * Math.PI / 180, p = project(R, { x: Math.sin(r) * 5, y: Math.cos(r) * 5, z: -1.55 }, opt);
+    assert.ok(p.visible && Math.abs(p.x - 200) < 1e-6, `alpha ${alpha}: x ${p.x}`);
+  }
+  assert.equal(greenBearing(10, { bearing: 200, pitch: -20 }, 33), 33, '고정');
+  assert.equal(greenBearing(10, { bearing: 200, pitch: -85 }), 10, '바로 아래를 보면 직전 방향 유지');
 });
