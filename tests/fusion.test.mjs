@@ -38,7 +38,7 @@ test('AR 선 만들기: 그린 격자·경사 화살표·홀·퍼팅 길이 측�
   assert.ok(ov.lines.some(l => l.c[0] === 143), '경사 화살표'); assert.ok(ov.labels.some(l => l.t.includes('6.00m')));
   // 등고선·능선이 잰 표면 위에 붙음: 가운데가 솟은 그린(등마루 x=0)
   const hill = (x, y) => 0.02 * y + 0.12 * Math.exp(-(x * x) / 0.8), g2 = { ...grid, h: grid.h.map((_, k) => hill(grid.x0 + (k % nx) * 0.25, grid.y0 + Math.floor(k / nx) * 0.25)) };
-  const o2 = greenOverlay({ ...scan, grid: g2 }), ridge = o2.lines.filter(l => l.w === 3.4 && l.c[0] === 255), cont = o2.lines.filter(l => l.w === 1.7 || l.w === 2.8);
+  const o2 = greenOverlay({ ...scan, grid: g2 }), ridge = o2.lines.filter(l => l.w === 2.2 && l.c[0] === 255), cont = o2.lines.filter(l => (l.w === 1.7 || l.w === 2.8));
   assert.ok(ridge.length >= 1 && ridge.some(l => l.p.length / 3 > 15), '능선'); assert.ok(cont.length >= 6, `등고선 ${cont.length}`); assert.ok(o2.labels.some(l => l.t === '능선'));
   for (let i = 0; i < ridge[0].p.length; i += 3) assert.ok(Math.abs(ridge[0].p[i]) < 0.25, '능선은 등마루 위');
   for (const l of cont) for (let i = 0; i < l.p.length; i += 3) assert.ok(Math.abs(l.p[i + 2] - 0.006 - hill(l.p[i], l.p[i + 1])) < 0.02, '등고선은 표면 위');

@@ -2,14 +2,14 @@
 import { mountGreen3D, ovalInside } from './green3d.js';
 import { todayKey } from '../core/remote.js';
 import { greenToday, recordPuttFeel } from '../core/insights.js';
-import { depthInfo, measureWithDepth, surveyWithDepth, processSurvey, KIND_WORD, liveDepth, sendOverlay, greenOverlay } from '../core/depth.js';
+import { depthScale, depthInfo, measureWithDepth, surveyWithDepth, processSurvey, KIND_WORD, liveDepth, sendOverlay, greenOverlay } from '../core/depth.js';
 import { saveFile } from '../core/files.js';
 import { fuse, SIGMA, srcLine, blendWeight } from '../core/fusion.js';
 import { S, save, allowed, activeHole, activeCourse, currentMode, FEATURE_NAMES } from '../core/state.js';
 import { distance, toLocal, toRad } from '../core/geo.js';
 import { Sensors, sampleTilt, startSteps, onOrientation, startOrientation, vibrate, speak } from '../core/sensors.js';
 import { smoothAngle, rotationMatrix, project, focalPx, cameraAxis, unproject, groundHit } from '../core/arproj.js';
-import { lineFrame, distanceRings, SlopeFlow, resamplePath, slopeVerdict, fallLine, contours, ridgeLines, lineProfile, slopeHue, greenBearing } from '../core/greenar.js';
+import { lineFrame, distanceRings, SlopeFlow, resamplePath, slopeVerdict, fallLine, contours, ridgeLines, lineProfile, slopeHue, greenBearing, joinSegs } from '../core/greenar.js';
 import { muFromStimp, buildSurface, fitQuadFromGradients, fitGridFromGradients, shapeGrid, windSlope, optimizePutt, backswingCm, CUP_W } from '../physics/putt.js';
 import { openCamera, GroundProjector, coverTransform, zoomed, attachZoom } from '../core/camera.js';
 import { drawGreen, makeView } from './greencanvas.js';
@@ -17,6 +17,7 @@ import { $, $$, esc, toast, sheet, lockedCard, confBadge, metronome, signed, DU 
 import { immersive } from '../core/screen.js';
 import { mapSheetPage, sheetHTML } from '../map.js';
 import { icon } from '../icons.js';
+import { loadDeclination, declination, windView, windParts, windTitle, windNote } from '../core/wind.js';
 
 const STAND_BACK = 0.6; // 공 뒤에 서는 거리 (m)
 const PREVIEW_D = 8; // 거리를 재기 전 카메라 화면에 그린 굴곡을 미리 그릴 임시 거리 (m)
@@ -242,6 +243,7 @@ function measureTab(body, canSlope) {
   });
   $('#calc').onclick = compute;
   $('#depthGo')?.addEventListener('click', () => runDepth(canSlope));
+  if ($('#tapeGo')) $('#tapeGo').onclick = tapeSheet;
   $('#surveyGo')?.addEventListener('click', runSurvey);
 }
 
@@ -252,7 +254,18 @@ function depthCard() {
   return `<div class="card dp-card"><button class="dp-go" id="depthGo"><i>📏</i><span><b>${sc ? '다시 재기' : E ? '카메라로 한 번에 재기' : '깊이 카메라로 측정'}</b><small>${E ? '공 → 홀을 찍고 그린을 한 번 비추면 거리와 높낮이를 재요' : `${KIND_WORD[depth.kind] || '카메라'} · 거리(cm) + 그린 높이 지도`}</small></span><em>›</em></button>
     ${sc ? `<div class="dp-res"><div><small>거리</small><b>${sc.D.toFixed(2)}m</b></div><div><small>${sc.dh >= 0 ? '오르막' : '내리막'}</small><b>${Math.abs(sc.dh * 100).toFixed(0)}cm</b></div><div><small>믿음</small><b>${confWord(sc.conf)}</b></div></div>
       <p class="sub">${esc(KIND_WORD[sc.kind] || '카메라')}${sc.planeOnly ? ' · 그린을 덜 비춰서 평균 기울기만 썼어요' : ` · 길의 ${Math.round(sc.coverage * 100)}%를 봤어요`}</p>` : ''}
+    ${sc?.rawD ? `<button class="dp-sv" id="tapeGo">📐 줄자로 정밀하게 맞추기 <small>(${S.settings.depthCal?.length ? `${S.settings.depthCal.length}번 맞춤 · ±${(depthScale(S.settings.depthCal).scaleSd * 100).toFixed(1)}%` : '지금 ±1%'})</small></button>` : ''}
     ${allowed('greenSlope') ? `<button class="dp-sv" id="surveyGo">🛰️ 이 그린 전체 측량하기 <small>(골프장 직원용 · 1분)</small></button>` : ''}</div>`;
+}
+// 📐 방금 폰으로 잰 공→홀을 줄자로도 재서 넣으면, 다음부터 거리·높이가 그 비율로 맞춰짐
+function tapeSheet() {
+  const sc = G.scan; if (!sc?.rawD) return;
+  sheet({ title: '📐 줄자로 맞추기', body: `<p>방금 폰으로 잰 <b>공에서 홀 가운데까지</b>를 줄자로 재서 넣어 주세요. 3m 이상이면 좋고, 2~3번 하면 더 정확해져요.</p>
+      <label class="f"><span>줄자로 잰 거리 (m)</span><input type="number" id="tapeM" step="0.001" min="0.5" inputmode="decimal" placeholder="${sc.D.toFixed(3)}"></label>`,
+    actions: [...(S.settings.depthCal?.length ? [{ label: '맞춘 값 지우기', onClick: () => { S.settings.depthCal = []; save('settings'); render(); } }] : []), { label: '취소' }, { label: '맞추기', kind: 'primary', onClick: () => {
+      const t = +$('#tapeM').value, q = t / sc.rawD; if (!(t >= 0.5)) { toast('줄자로 잰 거리를 넣어 주세요'); return false; }
+      if (q < 0.93 || q > 1.07) { toast(`폰이 잰 값(${sc.rawD.toFixed(2)}m)과 7% 넘게 달라요 · 같은 두 점인지 확인해 주세요`, 4500); return false; }
+      S.settings.depthCal = [...(S.settings.depthCal || []), { t, m: sc.rawD }].slice(-5); save('settings'); toast(`맞췄어요 · 다음부터 ${((depthScale(S.settings.depthCal).scale - 1) * 100).toFixed(1)}% 고쳐서 재요`, 3500); render(); } }] });
 }
 // 🛰️ 그린 전체 측량 → 이 홀 그린맵(이 휴대폰) + 관리자에게 보낼 파일
 async function runSurvey() {
@@ -281,7 +294,7 @@ async function runDepth(canSlope) {
   };
   try {
     if (!canSlope) { // 대회 모드: 거리만 (선은 규칙상 안 그림)
-      const r = await measureWithDepth({ scan: false }); if (r.cancelled) return;
+      const r = await measureWithDepth({ scan: false, cal: S.settings.depthCal }); if (r.cancelled) return;
       take(r); toast(`📏 ${r.D.toFixed(2)}m`, 3000); render(); return;
     }
     // 🔴 실시간: 잰 뒤에도 AR 화면이 열린 채로 → 측정한 그린 표면 위에 격자·경사 화살표·퍼팅 길을 고정해서 보여 줌
@@ -289,12 +302,15 @@ async function runDepth(canSlope) {
     const info = () => {
       const r = G.result, sc = lastScan; if (!sc) return '';
       const along = sc.slope.along * 100, cross = sc.slope.cross * 100;
-      const parts = [`홀까지 ${sc.D.toFixed(2)}m`, `${sc.dh >= 0 ? '⬆' : '⬇'} ${Math.abs(sc.dh * 100).toFixed(1)}cm`, `${along >= 0 ? '오르막' : '내리막'} ${Math.abs(along).toFixed(1)}% · ${Math.abs(cross) < 0.1 ? '좌우 평평' : `${cross > 0 ? '오른쪽' : '왼쪽'}이 ${Math.abs(cross).toFixed(1)}% 높음`}`];
-      if (r && allowed('puttLine')) parts.push(`${aimText(r)} · 퍼터를 뒤로 ${Math.round(backswingCm(r.flatEquiv, S.calib))}cm`); else parts.push('퍼팅 길 계산 중…');
+      const parts = [`홀까지 ${sc.D.toFixed(2)}m${sc.err ? ` ±${Math.max(1, Math.round(sc.err * 100))}cm` : ''}`, `${sc.dh >= 0 ? '⬆' : '⬇'} ${Math.abs(sc.dh * 100).toFixed(1)}cm`, `${along >= 0 ? '오르막' : '내리막'} ${Math.abs(along).toFixed(1)}% · ${Math.abs(cross) < 0.1 ? '좌우 평평' : `${cross > 0 ? '오른쪽' : '왼쪽'}이 ${Math.abs(cross).toFixed(1)}% 높음`}`];
+      if (r && allowed('puttLine')) parts.push(`🎯 치는 속도 ${r.v0.toFixed(2)}m/s (평지 ${r.flatEquiv.toFixed(1)}m 세기) · 방향 ${dirDeg(r)}`, `${aimText(r)} · 퍼터를 뒤로 ${Math.round(backswingCm(r.flatEquiv, S.calib))}cm · ${r.time?.toFixed(1) ?? '–'}초 뒤 홀`); else parts.push('퍼팅 길 계산 중…');
+      const wv = allowed('windAdjust') ? windView(App_?.weather, { holeTrue: sc.brg }) : null; if (wv && sc.brg != null) parts.push(`🌬️ 홀 쪽 기준 ${windParts(wv)} m/s`);
       return parts.join(String.fromCharCode(10));
     };
     liveSend = () => { if (lastScan) sendOverlay(greenOverlay(lastScan, allowed('puttLine') ? G.result : null, { info: info() })); };
-    await liveDepth({ mode: 'green', onScan: r => { lastScan = r; take(r); G.result = null; render(); compute(); return greenOverlay(r, null, { info: info() }); } });
+    if (Sensors.pos) await loadDeclination(Sensors.pos.lat, Sensors.pos.lon);
+    const wv0 = allowed('windAdjust') ? windView(App_?.weather) : null;
+    await liveDepth({ mode: 'green', wind: { decl: declination(), ...depthScale(S.settings.depthCal), ...(wv0 ? { windSpeed: wv0.speed, windFrom: wv0.from, windGust: wv0.gust || 0, windNote: windNote(wv0) } : {}) }, onScan: r => { lastScan = r; take(r); G.result = null; render(); compute(); return greenOverlay(r, null, { info: info() }); } });
     liveSend = null; render();
   } catch (e) { liveSend = null; toast('재지 못했어요: ' + (e?.message || e), 4000); }
 }
@@ -348,17 +364,24 @@ function stepsSheet() {
 // 🌬️ 오늘 바람을 퍼팅 물리에 (방향을 아는 경우만: 골프장 그린맵은 북쪽 기준 · 직접 재기는 카메라로 홀을 누른 방향)
 function windFix(geo) {
   const w = App_?.weather; if (!w || !allowed('puttLine')) return null;
-  const brg = geo.kind === 'grid' && G.src === 'grid' && activeHole()?.greenGrid?.origin ? 0 : geo.kind === 'onsite' && G.lineBrg != null ? G.lineBrg : null;
-  return windSlope(w.windSpeed, w.windFrom, brg);
+  const f = windSlope(w.windSpeed, w.windFrom, yAxisTrue(geo)); if (!f) return null;
+  const sd = Math.hypot(w.gust > w.windSpeed ? (w.gust - w.windSpeed) / 3 : 0, w.windSd || 0) / Math.max(0.5, w.windSpeed); // 돌풍 + 예보끼리의 차이
+  return { ...f, vec: { ...f.vec, rho: w.rho || 1.2, sd: Math.min(0.6, sd) } };
 }
-function compute() {
+// 그린 좌표 y축의 진북 방위(°): 그린맵 = 북쪽 · 카메라 스캔 = 네이티브가 잰 공→홀 방위 · 직접 재기 = 홀을 누를 때 나침반(자북) + 편각 · 모르면 null
+function yAxisTrue(geo) {
+  if (geo.kind === 'grid') return G.src === 'grid' && activeHole()?.greenGrid?.origin ? 0 : G.src === 'scan' ? G.scan?.brg ?? null : null;
+  const b = G.lineBrg ?? arBrg; return b != null ? b + declination() : null; // 홀을 안 눌렀으면 카메라가 보는 쪽 = 홀 쪽
+}
+let arBrg = null; // AR에서 고정하지 않았을 때 지금 보는 방위(자북)
+function compute({ quiet = false } = {}) {
   const geo = geometry();
   if (geo.D < 0.3) return toast('거리를 먼저 입력하세요');
-  if (geo.kind === 'onsite' && !geo.nMeas && allowed('greenSlope')) toast('경사 측정이 없어 평지로 가정합니다');
-  const res = $('#result'); res.innerHTML = '<div class="card"><div class="empty">물리 시뮬레이션 · 몬테카를로 계산 중…</div></div>';
-  const wf = windFix(geo), spec = wf ? { ...geo.spec, correction: { a: (geo.spec.correction?.a || 0) + wf.a, b: (geo.spec.correction?.b || 0) + wf.b } } : geo.spec;
+  if (!quiet && geo.kind === 'onsite' && !geo.nMeas && allowed('greenSlope')) toast('경사 측정이 없어 평지로 가정합니다');
+  const res = $('#result'); if (!quiet) res.innerHTML = '<div class="card"><div class="empty">물리 시뮬레이션 · 몬테카를로 계산 중…</div></div>';
+  const wf = windFix(geo), spec = wf ? { ...geo.spec, wind: wf.vec } : geo.spec;
   const msg = { id: ++reqId, spec, mu: muFromStimp(G.stimp), ball: geo.ball, hole: geo.hole, skill: { sigmaAimDeg: S.settings.aimSigma, sigmaSpeed: S.settings.speedSigma } };
-  const done = r => { if (msg.id !== reqId) return; G.result = { ...r, conf: confidence(geo), D: geo.D, kind: geo.kind }; G.revealed = false; renderResult(allowed('puttLine')); liveSend?.(); if (G.tab === 'map') mapTab($('#tabBody')); announce(); };
+  const done = r => { if (msg.id !== reqId) return; G.result = { ...r, conf: confidence(geo), D: geo.D, kind: geo.kind }; G.revealed = false; renderResult(allowed('puttLine')); liveSend?.(); if (G.tab === 'map') mapTab($('#tabBody')); if (!quiet) announce(); };
   try {
     worker = worker || new Worker(new URL('../physics/putt.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = e => { if (e.data.ok) done(e.data.r); else fallback(); };
@@ -378,6 +401,7 @@ function aimText(r) {
   if (cm < 5) return '홀 가운데를 보고';
   return `홀 ${r.aimCups > 0 ? '왼쪽' : '오른쪽'}으로 ${cm}cm${a >= 0.5 ? ` (컵 ${a.toFixed(1)}개)` : ''}`;
 }
+const dirDeg = r => { const d = Math.abs(r.theta) * 180 / Math.PI; return d < 0.05 ? '홀 정면' : `홀 ${r.theta > 0 ? '왼쪽' : '오른쪽'} ${d.toFixed(1)}°`; };
 // 소리로 읽기: '홀 왼쪽 27센티 지점을 보고, 퍼터를 뒤로 30센티 빼서 치세요'
 function sayPutt(r, bs) {
   const cm = Math.round(Math.abs(r.aimOffset) * 100);
@@ -569,7 +593,7 @@ function arTab(body, canLine) {
   const toLocalG = e => { const r = b0 * Math.PI / 180, c = Math.cos(r), sn = Math.sin(r); return { x: e.x * c - e.y * sn, y: e.x * sn + e.y * c }; };
   const prec = document.createElement('div'); prec.className = 'gar-prec'; $('#cam').appendChild(prec);
   prec.addEventListener('click', e => { const b = e.target.closest('[data-gp]'); if (!b) return; G.precOpen = b.dataset.gp === 'open'; saveG(); }); // 숫자 판 펼치기·접기
-  startOrientation();
+  startOrientation(); if (Sensors.pos) loadDeclination(Sensors.pos.lat, Sensors.pos.lon);
   // 정적 장면(한 번만 계산): 표면·시야 좌표·거리 링
   const surf = buildSurface(geo.spec), D = geo.D || 1, frame = lineFrame(geo.ball, geo.hole, STAND_BACK);
   const rMax = D + STAND_BACK + 3;
@@ -577,10 +601,21 @@ function arTab(body, canLine) {
   const flow = scene && canSlope ? new SlopeFlow(surf, frame, geo.inside, { rMax, rMin: STAND_BACK + 0.3 }) : null;
   const zOf = s => (scene && canSlope ? surf.height(s.x, s.y) - scene.h0 : 0);
   // 🗺️ 굴곡 표현 (측량에서 쓰는 일반 기법): 2cm 등고선(10cm마다 굵게) · 능선(노랑)/골(파랑) — 경사를 잰 그린만
-  const topo = scene && canSlope ? contours(surf, frame, geo.inside, { rMax }) : null;
-  const ridges = scene && canSlope ? ridgeLines(surf, frame, geo.inside, { rMax, h0: scene.h0, half: Math.max(2.5, Math.min(5, D * 0.45)) }) : [];
+  // 간격은 보이는 높이 차에 맞춰 12줄쯤 (0.5·1·2·5cm) · 5줄마다 굵은 계곡선 · 줄이 적으면 반 칸 점선(간곡선)
+  const cOpt = { rMax, cell: 0.1 }, probe = scene && canSlope ? contours(surf, frame, geo.inside, { rMax, interval: 0.02 }) : null, cStep = probe ? [0.005, 0.01, 0.02, 0.05].find(s => (probe.hi - probe.lo) / s <= 14) || 0.1 : 0;
+  const topo = probe ? contours(surf, frame, geo.inside, { ...cOpt, interval: cStep, major: cStep * 5 }) : null;
+  const halfLines = topo && topo.lines.length && topo.lines.length < 6 ? contours(surf, frame, geo.inside, { ...cOpt, interval: cStep / 2, major: 9 }).lines.filter(L => Math.round(L.level / (cStep / 2)) % 2 !== 0).map(L => joinSegs(L.segs)) : [];
+  const ridges = scene && canSlope ? ridgeLines(surf, frame, geo.inside, { rMax, h0: scene.h0, half: Math.max(2.5, Math.min(5, D * 0.45)) }).filter(r => r.pts.length >= 7) : [] /* 1.5m보다 짧은 토막은 뺌 */;
+  // 지형선: 표면을 덮는 0.5m 격자 (평평한 그린에도 늘 깔림 · 가장자리로 갈수록 옅게)
+  const mesh = [], contourLines = topo ? topo.lines.map(L => ({ ...L, runs: joinSegs(L.segs) })) : [];
+  if (scene && canSlope) {
+    const hx = Math.min(5, Math.max(2.5, D * 0.4)), nx = Math.floor(hx * 2), y1 = D + STAND_BACK + 2, pt = (x, y) => { const s = frame.toSurf({ x, y }); return geo.inside(s) ? { x, y, z: zOf(s), a: Math.min(1, (hx + 0.3 - Math.abs(x)) / 1.2, (y1 + 0.3 - y) / 1.5) } : null; };
+    for (let i = -nx; i <= nx; i++) { const l = []; for (let y = 0.5; y <= y1; y += 0.25) l.push(pt(i / 2, y)); mesh.push({ big: i % 2 === 0, pts: l }); }
+    for (let j = 1; j / 2 <= y1; j++) { const l = []; for (let x = -nx / 2; x <= nx / 2 + 1e-6; x += 0.25) l.push(pt(x, j / 2)); mesh.push({ big: j % 2 === 0, pts: l }); }
+  }
   const verdict = canSlope && scene && !needD ? slopeVerdict(surf.height(geo.hole.x, geo.hole.y) - surf.height(geo.ball.x, geo.ball.y), D) : null;
   const fall = canSlope && scene ? fallLine(surf, frame, geo.ball) : null;
+  let still = null; arBrg = null;
   let dots = null, dotsFor = null, t0 = performance.now(), last = t0;
 
   const calBtn = () => { if (!distMode) $('#arCal').textContent = arLock == null ? '🎯 홀컵 탭으로 고정' : '📷 카메라 따라가기'; };
@@ -597,7 +632,7 @@ function arTab(body, canLine) {
   $('#arClose').onclick = () => { G.tab = G.arMode === 'distance' ? 'measure' : (G.prevTab || 'measure'); G.arMode = null; saveG(); render(); };
   if (!distMode) bindArPanel(geo);
   $('#arCal').onclick = () => { if (distMode) { G.arMode = null; G.tab = 'measure'; render(); } else if (arLock == null) msg.textContent = '👆 화면에서 진짜 홀컵을 누르세요';
-    else { arLock = null; tapPt = null; calGap = null; calBtn(); msg.textContent = '카메라를 따라가요 · 홀을 누르면 고정돼요'; } };
+    else { arLock = null; if (geo.kind === 'onsite') { G.lineBrg = null; arBrg = null; saveG(); } tapPt = null; calGap = null; calBtn(); msg.textContent = '카메라를 따라가요 · 홀을 누르면 고정돼요'; } };
   // 📏 이 화면의 선은 잰 기울기로 계산한 것 → 깊이 카메라가 되는 폰이면 실제 표면에 붙는 AR로 바로 갈 수 있게
   const real = $('#arReal'); if (real) depthInfo().then(d => { depth = d; real.hidden = !d.ok; }); // 깊이를 못 쓰는 폰·웹에서는 숨김
   if (real) real.onclick = () => { stopAR(); G.prevTab = 'measure'; G.tab = 'measure'; saveG(); render(); runDepth(true); };
@@ -611,7 +646,7 @@ function arTab(body, canLine) {
     if (arLock == null) {
       // 누른 곳 = 진짜 홀: 그린의 '앞' 방위를 돌려 홀이 그 방향에 오게, 카메라가 본 거리와 입력 거리 차이도 알려 줌
       const hv = frame.toView(geo.hole), want = Math.atan2(hv.x, hv.y) * 180 / Math.PI;
-      b0 = arLock = (gh.bearing - want + 360) % 360; calBtn(); if (geo.kind === 'onsite') G.lineBrg = gh.bearing;
+      b0 = arLock = (gh.bearing - want + 360) % 360; calBtn(); if (geo.kind === 'onsite') { G.lineBrg = gh.bearing; saveG(); if (canLine && App_?.weather) compute(); } // 이제 홀 방위를 아니 바람까지 넣어 다시 계산
       calGap = gh.h - Math.hypot(hv.x, hv.y);
       vibrate(40); msg.textContent = `✅ 홀에 고정했어요 · 카메라가 본 거리와 ${calGap >= 0 ? '+' : ''}${(calGap * 100).toFixed(0)}cm 차이`;
       return;
@@ -634,6 +669,12 @@ function arTab(body, canLine) {
       pa = smoothAngle(pa, al, 0.25); pb = pb == null ? Sensors.beta : pb + (Sensors.beta - pb) * 0.3; pg = pg == null ? Sensors.gamma : pg + (Sensors.gamma - pg) * 0.3;
       Rm = rotationMatrix(pa, pb, pg || 0);
       b0 = greenBearing(b0, cameraAxis(Rm), arLock);
+      // 🌬️ 고정하지 않아도: 카메라를 0.7초쯤 한쪽으로 두면 그쪽을 홀 방향으로 보고 바람까지 넣어 다시 계산 (말없이)
+      if (arLock == null && geo.kind === 'onsite' && G.lineBrg == null && !needD && canLine && allowed('windAdjust') && App_?.weather && b0 != null) {
+        const turn = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
+        if (!still || turn(still.b, b0) > 2) still = { b: b0, t: now };
+        else if (now - still.t > 700 && (arBrg == null || turn(arBrg, b0) > 4) && G.result) { arBrg = b0; compute({ quiet: true }); }
+      }
     }
     const W0 = cv.clientWidth, so = (screen.orientation && screen.orientation.angle) || 0;
     const f = focalPx(S.settings.cameraVFov || 63, T.vh) * T.s * k;
@@ -646,29 +687,38 @@ function arTab(body, canLine) {
       const poly = (pts, close) => { ctx.beginPath(); let pen = false; for (const q of pts) { const p = P(q); if (!p) { pen = false; continue; } pen ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y); pen = true; } if (close) ctx.closePath(); ctx.stroke(); };
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
 
+      // 꺾이지 않는 곡선 (가운데 점끼리 잇는 2차 곡선)
+      const curve = pts => { ctx.beginPath(); let run = []; const end = () => { if (run.length > 1) { ctx.moveTo(run[0].x, run[0].y); for (let i = 1; i < run.length - 1; i++) ctx.quadraticCurveTo(run[i].x, run[i].y, (run[i].x + run[i + 1].x) / 2, (run[i].y + run[i + 1].y) / 2); const e = run[run.length - 1]; ctx.lineTo(e.x, e.y); } run = []; }; for (const q of pts) { const p = P(q); p ? run.push(p) : end(); } end(); ctx.stroke(); };
+      // ⓪ 지형선: 멀수록 가늘고 옅게
+      ctx.lineCap = 'butt';
+      for (const g of mesh) for (let i = 1; i < g.pts.length; i++) {
+        const a = g.pts[i - 1], b = g.pts[i]; if (!a || !b) continue; const p = P(a), q = P(b); if (!p || !q) continue;
+        const near = Math.max(0.35, Math.min(1, 2.6 / p.d)), al = Math.max(0, Math.min(a.a, b.a)) * near * (g.big ? 0.75 : 0.45) * (contourLines.length >= 3 ? 0.5 : 1);
+        for (const pass of [0, 1]) { ctx.strokeStyle = pass ? `rgba(237,255,220,${al})` : `rgba(0,0,0,${al * 0.35})`; ctx.lineWidth = ((g.big ? 1.6 : 1.1) * near + (pass ? 0 : 1.6)) * k; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke(); }
+      }
+      ctx.lineCap = 'round';
       // ① 등고선: 같은 높이를 잇는 선 (낮은 곳 파랑 → 높은 곳 주황) · 10cm마다 굵게 + 높이 글자 · 어두운 테두리로 어떤 바탕에서도 보이게
       if (topo && topo.lines.length) {
         const span = Math.max(0.01, topo.hi - topo.lo), col = lv => { const t = (lv - topo.lo) / span; const c = t < 0.5 ? [88 + (255 - 88) * t * 2, 180 + (255 - 180) * t * 2, 255] : [255, 255 - (255 - 159) * (t - 0.5) * 2, 255 - (255 - 67) * (t - 0.5) * 2]; return `rgb(${c.map(Math.round).join(',')})`; };
-        for (const pass of [0, 1]) for (const L of topo.lines) {
-          ctx.strokeStyle = pass ? col(L.level) : 'rgba(0,0,0,.45)'; ctx.lineWidth = ((L.major ? 2.4 : 1.3) + (pass ? 0 : 2)) * k;
-          ctx.beginPath();
-          for (const [a, b] of L.segs) { const pa2 = P(a), pb2 = P(b); if (!pa2 || !pb2) continue; ctx.moveTo(pa2.x, pa2.y); ctx.lineTo(pb2.x, pb2.y); }
-          ctx.stroke();
+        for (const pass of [0, 1]) for (const L of contourLines) {
+          ctx.strokeStyle = pass ? col(L.level) : 'rgba(0,0,0,.28)'; ctx.lineWidth = ((L.major ? 2.2 : 1.3) + (pass ? 0 : 1.8)) * k;
+          for (const r of L.runs) curve(r);
         }
+        ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1.1 * k; ctx.setLineDash([6 * k, 5 * k]); for (const rs of halfLines) for (const r of rs) curve(r); ctx.setLineDash([]);
         ctx.font = `800 ${11 * k}px system-ui, sans-serif`; ctx.textAlign = 'center';
         for (const L of topo.lines) {
-          if (!L.major || Math.abs(L.level) < 0.005) continue;
+          if (!L.major || Math.abs(L.level) < 0.002) continue;
           const seg = L.segs.reduce((m, sg) => (Math.abs(sg[0].x) < Math.abs(m[0].x) ? sg : m), L.segs[0]), q = P(seg[0]); if (!q) continue;
-          const t = `${L.level > 0 ? '+' : '−'}${Math.round(Math.abs(L.level) * 100)}cm`, w = ctx.measureText(t).width + 10 * k;
+          const t = `${L.level > 0 ? '+' : '−'}${+(Math.abs(L.level) * 100).toFixed(1)}cm`, w = ctx.measureText(t).width + 10 * k;
           ctx.fillStyle = 'rgba(0,0,0,.6)'; roundRect(ctx, q.x - w / 2, q.y - 9 * k, w, 17 * k, 6 * k); ctx.fill(); ctx.fillStyle = col(L.level); ctx.fillText(t, q.x, q.y + 4 * k);
         }
         ctx.textAlign = 'start';
       }
-      // ①-2 능선(노랑 점선: 공이 갈라지는 곳) · 골(파랑 점선: 공이 모이는 곳)
+      // ①-2 능선(노랑: 공이 갈라지는 곳) · 골(파랑: 공이 모이는 곳) — 부드러운 띠 + 가는 심
       for (const rl of ridges) {
         const c = rl.kind === 'ridge' ? '#ffe066' : '#58b4ff';
-        for (const pass of [0, 1]) { ctx.strokeStyle = pass ? c : 'rgba(0,0,0,.5)'; ctx.lineWidth = (pass ? 3 : 5.5) * k; ctx.setLineDash(pass ? [10 * k, 7 * k] : []); poly(rl.pts); }
-        ctx.setLineDash([]);
+        for (const pass of [0, 1]) { ctx.globalAlpha = pass ? 0.95 : 0.25; ctx.strokeStyle = c; ctx.lineWidth = (pass ? 2.2 : 11) * k; curve(rl.pts); }
+        ctx.globalAlpha = 1; if (rl !== ridges.find(q => q.kind === rl.kind)) continue; // 이름표는 종류마다 가장 긴 줄 하나만
         // 이름표는 화면 안에 보이는 점에 (가운데부터 바깥으로 찾음)
         let m = null; const Wc = cv.width, Hc = cv.height, mid = Math.floor(rl.pts.length / 2);
         for (let o = 0; o < rl.pts.length && !m; o++) for (const i of [mid + o, mid - o]) { const q = rl.pts[i] && P(rl.pts[i]); if (q && q.x > 40 * k && q.x < Wc - 80 * k && q.y > 120 * k && q.y < Hc - 140 * k) { m = q; break; } }
@@ -730,6 +780,8 @@ function arTab(body, canLine) {
         poly(dots.filter(d => d.s <= 0.6).map(d => ({ ...frame.toView(d), z: zOf(d) })));
         ctx.shadowBlur = 0;
         const ap = P({ ...frame.toView(r.aimPoint), z: zOf(r.aimPoint) });
+        const b0p = P({ x: 0, y: STAND_BACK, z: zOf(geo.ball) });
+        if (ap && b0p) { ctx.strokeStyle = 'rgba(255,226,122,.85)'; ctx.lineWidth = 1.8 * k; ctx.setLineDash([9 * k, 7 * k]); ctx.beginPath(); ctx.moveTo(b0p.x, b0p.y); ctx.lineTo(ap.x, ap.y); ctx.stroke(); ctx.setLineDash([]); } // 출발 방향: 공 → 조준점
         if (ap) { ctx.strokeStyle = 'rgba(255,226,122,.9)'; ctx.lineWidth = 2 * k; ctx.beginPath(); ctx.arc(ap.x, ap.y, 9 * k, 0, 7); ctx.stroke(); ctx.fillStyle = '#ffe27a'; ctx.font = `700 ${13 * k}px system-ui, sans-serif`; ctx.fillText('조준점', ap.x + 12 * k, ap.y + 4 * k); }
         info.textContent = easy() ? `${aimText(r)} · 퍼터를 뒤로 ${Math.round(backswingCm(r.flatEquiv, S.calib))}cm` : `${cupsText(r)} · 평지 ${r.flatEquiv.toFixed(1)}m 세기 · 백스윙 ${Math.round(backswingCm(r.flatEquiv, S.calib))}cm`;
       } else if (needD) info.textContent = '홀컵을 누르면 거리를 재요';
@@ -762,6 +814,15 @@ function arTab(body, canLine) {
         ctx.fillStyle = '#fff'; ctx.font = `700 ${11 * k}px system-ui, sans-serif`; ctx.textAlign = 'center';
         ctx.fillText(`${fall.pct.toFixed(1)}%`, cx, cy + R0 + 13 * k); ctx.fillText('물 흐름', cx, cy + R0 + 26 * k); ctx.textAlign = 'start';
       }
+      // 🌬️ 바람 나침반: 화살표 = 지금 보는 쪽 기준으로 바람이 밀어 가는 방향 · N = 진북
+      const wv = allowed('windAdjust') ? windView(App_?.weather) : null;
+      if (wv) {
+        const camT = cameraAxis(Rm).bearing + declination(), cx = 40 * k, cy = top + (fall && fall.pct >= 0.3 ? 128 : 30) * k, R0 = 26 * k;
+        ctx.fillStyle = 'rgba(16,24,20,.6)'; ctx.beginPath(); ctx.arc(cx, cy, R0, 0, 7); ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 1.5 * k; ctx.stroke(); ctx.textAlign = 'center';
+        ctx.save(); ctx.translate(cx, cy); ctx.rotate(-camT * Math.PI / 180); ctx.fillStyle = '#ff8a7a'; ctx.font = `800 ${9 * k}px system-ui, sans-serif`; ctx.fillText('N', 0, -R0 + 9 * k); ctx.restore();
+        ctx.save(); ctx.translate(cx, cy); ctx.rotate((wv.to - camT) * Math.PI / 180); ctx.fillStyle = '#7fe0ff'; ctx.beginPath(); ctx.moveTo(0, -R0 + 4 * k); ctx.lineTo(8 * k, 1 * k); ctx.lineTo(2 * k, -1 * k); ctx.lineTo(2 * k, R0 - 5 * k); ctx.lineTo(-2 * k, R0 - 5 * k); ctx.lineTo(-2 * k, -1 * k); ctx.lineTo(-8 * k, 1 * k); ctx.closePath(); ctx.fill(); ctx.restore();
+        ctx.fillStyle = '#fff'; ctx.font = `700 ${11 * k}px system-ui, sans-serif`; ctx.fillText(`${wv.speed.toFixed(1)}m/s`, cx, cy + R0 + 13 * k); ctx.fillText('바람', cx, cy + R0 + 26 * k); ctx.textAlign = 'start';
+      }
       // 📍 누른 곳: 공·홀에서 거리
       if (tapPt) {
         const tp = P({ x: tapPt.x, y: tapPt.y, z: zOf(frame.toSurf(tapPt)) || 0 });
@@ -790,13 +851,16 @@ function arTab(body, canLine) {
       const db = Math.hypot(tapPt.x - bv.x, tapPt.y - bv.y), dhl = Math.hypot(tapPt.x - hv.x, tapPt.y - hv.y);
       tapLine = `<div class="gp-tap">📍 누른 곳 · 공에서 <b>${c2(db)}m</b> · 홀까지 <b>${c2(dhl)}m</b> <small>±${c2(tapPt.err)}m</small></div>`;
     }
+    const wv = allowed('windAdjust') ? windView(App_?.weather, { holeTrue: b0 == null ? null : b0 + declination() }) : null;
+    const wLine = wv ? `<div class="gp-wind">🌬️ <b>${windTitle(wv)}</b>${needD ? '' : ` · 홀 쪽 기준 ${windParts(wv)}`} <small>${windNote(wv)}</small></div>` : '';
+    const hitRow = r ? `<div class="gp-k gp-hit"><span><small>치는 속도</small><b>${r.v0.toFixed(2)}m/s</b></span><span><small>치는 방향</small><b>${dirDeg(r)}</b></span><span><small>평지로 치면</small><b>${c2(r.flatEquiv)}m</b></span></div>` : '';
     const key3 = `<div class="gp-k">
       <span><small>홀까지</small><b>${c2(D2)}m</b></span>
       <span><small>고저차</small><b>${dh >= 0 ? '⬆' : '⬇'} ${c1(Math.abs(dh * 100))}cm</b></span>
       ${r ? `<span><small>조준</small><b>${Math.abs(aimDeg) < 0.005 ? '정면' : `${aimDeg > 0 ? '왼쪽' : '오른쪽'} ${c1(Math.abs(r.aimCups ?? r.aimOffset / CUP_W))}컵`}</b></span>` : `<span><small>경사</small><b>${along >= 0 ? '오르막' : '내리막'} ${c1(Math.abs(along))}%</b></span>`}
       <button class="gp-more" data-gp="open" aria-label="숫자 모두 보기">▾</button></div>`;
-    if (needD) { prec.innerHTML = `<div class="gp-k"><span><small>홀까지</small><b>홀컵을 누르세요</b></span><span><small>발밑 경사</small><b>${along >= 0 ? '오르막' : '내리막'} ${c1(Math.abs(along))}%</b></span></div>`; return; }
-    if (!G.precOpen) { prec.innerHTML = key3 + tapLine; return; } // 📱 기본은 한 줄 (카메라 화면을 가리지 않게)
+    if (needD) { prec.innerHTML = `<div class="gp-k"><span><small>홀까지</small><b>홀컵을 누르세요</b></span><span><small>발밑 경사</small><b>${along >= 0 ? '오르막' : '내리막'} ${c1(Math.abs(along))}%</b></span></div>` + wLine; return; }
+    if (!G.precOpen) { prec.innerHTML = key3 + hitRow + wLine + tapLine; return; } // 📱 기본은 한 줄 (카메라 화면을 가리지 않게)
     prec.innerHTML = `<button class="gp-less" data-gp="close" aria-label="숫자 접기">▴ 접기</button><div class="gp-g">
       <span><small>홀까지</small><b>${c2(D2)}m</b></span>
       <span><small>직선</small><b>${c2(Math.hypot(D2, dh))}m</b></span>
@@ -812,7 +876,7 @@ function arTab(body, canLine) {
       <span><small>좌우 기울기</small><b>${c1(roll)}°</b></span>
       <span><small>방향</small><b>${c1(ax.bearing)}°</b></span>
       ${calGap != null ? `<span><small>홀 맞춤 차이</small><b>${calGap >= 0 ? '+' : ''}${(calGap * 100).toFixed(0)}cm</b></span>` : ''}
-    </div>${tapLine}`;
+    </div>${hitRow}${wLine}${tapLine}`;
   }
 }
 // ⚙ AR 화면 설정 판: 그린 화면(① 재기)의 기능을 카메라를 끄지 않고 바로 (닫혀 있으면 화면을 가리지 않음 · 열면 아래 절반만)
@@ -841,7 +905,7 @@ function profileHTML(geo) {
   return `<div class="gp-sec"><div class="gp-lab">퍼팅 길 높낮이 <span class="gp-end">홀이 ${Math.abs(end) < 0.5 ? '거의 같은 높이' : `${Math.abs(end).toFixed(1)}cm ${end > 0 ? '높아요 (오르막)' : '낮아요 (내리막)'}`}</span></div>
     <svg class="gp-prof" viewBox="0 0 ${W} ${Hh}" preserveAspectRatio="none" aria-label="공에서 홀까지 높낮이 그래프"><line x1="8" x2="${W - 8}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" class="z"/><polygon points="8,${Hh - 8} ${pts} ${W - 8},${Hh - 8}" class="f"/><polyline points="${pts}" class="l"/><circle cx="${X(0)}" cy="${Y(0)}" r="4" class="b"/><circle cx="${X(pr.at(-1).s)}" cy="${Y(end)}" r="4" class="h"/></svg>
     <div class="gp-axis"><span>공 0cm</span><span>${pr.at(-1).s.toFixed(1)}m</span><span>홀 ${end >= 0 ? '+' : '−'}${Math.abs(end).toFixed(1)}cm</span></div>
-    <p class="gp-key"><i class="k1"></i>낮은 곳 <i class="k2"></i>높은 곳 · 2cm마다 선 · <i class="k3"></i>능선 <i class="k4"></i>골 · 흐르는 줄 색 = 경사(초록 1% 미만 → 빨강 3% 이상)</p></div>`;
+    <p class="gp-key"><i class="k1"></i>낮은 곳 <i class="k2"></i>높은 곳 · 5줄마다 굵은 선에 높이 · <i class="k3"></i>능선 <i class="k4"></i>골 · 흐르는 줄 색 = 경사(초록 1% 미만 → 빨강 3% 이상)</p></div>`;
 }
 function bindArPanel(geo) {
   const pan = $('#arPan'), btn = $('#arSet'), close = $('#arClose'); if (!pan || !btn) return;

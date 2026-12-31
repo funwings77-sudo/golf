@@ -8,6 +8,11 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.Image;
@@ -43,6 +48,7 @@ import com.google.ar.core.Point;
 import com.google.ar.core.Pose;
 import com.google.ar.core.Session;
 import com.google.ar.core.Trackable;
+import com.google.ar.core.TrackingFailureReason;
 import com.google.ar.core.TrackingState;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -50,7 +56,12 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.lang.ref.WeakReference;
@@ -75,7 +86,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
 
     private GLSurfaceView glView;
     private Overlay overlay;
-    private TextView title, hint;
+    private TextView title, hint; private View topBox;
     private Button mainBtn, sideBtn;
     private Session session;
     private boolean installRequested = false, depthOn = false, scanWanted = true;
@@ -94,6 +105,52 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     private final ExecutorService surfPool = Executors.newSingleThreadExecutor(); private volatile boolean surfBusy = false; // 계산은 따로 → 카메라 화면이 안 끊김
     private volatile String ovInfo = "";
     private short[] dbuf; private int dW, dH;
+    // 표면을 재기 전(위치를 못 잡음 · 깊이 준비 중)에는 기울기 센서로 평평한 바닥 선을 깔아 둠
+    private final SurfaceLines.Lines floor = SurfaceLines.floor(); private volatile float[] tiltR;
+    private volatile String surfMsg = ""; private long msgAt = 0;
+    private final SensorEventListener tilt = new SensorEventListener() {
+        @Override public void onSensorChanged(SensorEvent e) {
+            if (e.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) { float[] r = new float[9]; SensorManager.getRotationMatrixFromVector(r, e.values); compassR = r; if (e.values.length > 4 && e.values[4] > 0) compassErr = (float) Math.toDegrees(e.values[4]); if (!compassOnly) return; }
+            float[] r = new float[9]; SensorManager.getRotationMatrixFromVector(r, e.values); tiltR = r; }
+        @Override public void onAccuracyChanged(Sensor s, int a) { }
+    };
+    // 🧭 나침반(자북)과 AR 좌표의 방향 차이를 계속 평균 → 흔들리는 나침반 대신 AR 추적으로 부드럽고 정확한 방위
+    private volatile float[] compassR; private volatile float compassErr = 0; private boolean compassOnly = false;
+    private double nSin = 0, nCos = 0; private int nN = 0; private double decl = 0, camTrue = Double.NaN;
+    private double windSpeed = -1, windFrom, windGust; private String windNote = "";
+    // ⚪ 조준점: 화면 가운데 또는 자동으로 찾은 공 → 땅 위 위치(세계 좌표) · 찍을 때는 여러 장의 가운데 값
+    private float[] aim, aimPx; private boolean aimBall = false; private final List<float[]> samples = new ArrayList<>(); private int tapTries = 0, aimNo = 0, occNo = 0; private float aimErr = 0.01f, errBall = 0, errHole = 0;
+    private byte[] luma;
+    // 📸 깊이 영상은 몇 장 전 화면에서 나온 것일 수 있음 → 그 순간의 자세를 찾아 씀 (걸을 때 cm 단위로 어긋나는 것을 막음)
+    private final long[] poseT = new long[60]; private final float[][] poseM = new float[60][16]; private long poseN = 0, scanTs = 0, linesAt = 0;
+    private double scale = 1, scaleSd = 0.01; // 📐 줄자로 맞춘 거리 비율 · 그 불확실한 정도
+    private float[] poseAt(long ts) { int b = -1; for (int i = 0; i < poseT.length; i++) if (poseT[i] != 0 && (b < 0 || Math.abs(poseT[i] - ts) < Math.abs(poseT[b] - ts))) b = i; return b < 0 || Math.abs(poseT[b] - ts) > 20_000_000L ? null : poseM[b].clone(); }
+    private static final class Shot { float[] d, c, m; int w, h; long ts; float fx, fy, cx, cy; }
+    // 깊이 한 장 + 믿을 만한 정도: 원본 깊이(점마다 신뢰도가 있음 · 지어낸 값이 없음)를 먼저, 너무 성기면 매끈한 깊이 영상 · 같은 장이면 null
+    private Shot shot(Frame frame, Camera cam, long last) {
+        Shot s = null; Image a = null, b = null;
+        try {
+            a = frame.acquireRawDepthImage16Bits(); b = frame.acquireRawDepthConfidenceImage();
+            if (a.getTimestamp() == last) return null;
+            float[] m = poseAt(a.getTimestamp());
+            if (m != null && a.getWidth() == b.getWidth() && a.getHeight() == b.getHeight()) {
+                Shot q = read(a, cam, m); q.c = new float[q.w * q.h]; Image.Plane p = b.getPlanes()[0]; ByteBuffer buf = p.getBuffer(); int rs = p.getRowStride(), ps = p.getPixelStride(), good = 0;
+                for (int v = 0; v < q.h; v++) for (int u = 0; u < q.w; u++) { float c = (buf.get(v * rs + u * ps) & 0xFF) / 255f; q.c[v * q.w + u] = c; if (c >= 0.3f && q.d[v * q.w + u] > 0) good++; }
+                if (good > q.w * q.h / 3) s = q;
+            }
+        } catch (Exception ignored) { // 원본 깊이가 아직 없음
+        } finally { if (a != null) a.close(); if (b != null) b.close(); }
+        if (s != null) return s;
+        Image i = null;
+        try { i = frame.acquireDepthImage16Bits(); if (i.getTimestamp() == last) return null; float[] m = poseAt(i.getTimestamp()); return m == null ? null : read(i, cam, m); }
+        catch (Exception e) { return null; } finally { if (i != null) i.close(); }
+    }
+    private static Shot read(Image img, Camera cam, float[] m) {
+        Shot s = new Shot(); int w = s.w = img.getWidth(), h = s.h = img.getHeight(); s.ts = img.getTimestamp(); s.m = m; s.d = new float[w * h]; Image.Plane pl = img.getPlanes()[0]; ByteBuffer buf = pl.getBuffer().order(ByteOrder.nativeOrder()); int rs = pl.getRowStride(), ps = pl.getPixelStride();
+        for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) s.d[v * w + u] = (buf.getShort(v * rs + u * ps) & 0xFFFF) / 1000f;
+        CameraIntrinsics k = cam.getTextureIntrinsics(); float[] f = k.getFocalLength(), c = k.getPrincipalPoint(); int[] dim = k.getImageDimensions();
+        s.fx = f[0] * w / dim[0]; s.fy = f[1] * h / dim[1]; s.cx = c[0] * w / dim[0]; s.cy = c[1] * h / dim[1]; return s;
+    }
     private volatile int pendingTap = -1;     // 찍기 요청 (0 공 · 1 홀)
     private volatile boolean finishReq = false;
     private Anchor ballA, holeA;
@@ -115,6 +172,8 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         String m = getIntent().getStringExtra("mode"); if (m != null) mode = m;
         if ("lie".equals(mode)) scanTarget = 25;
         current = new WeakReference<>(this);
+        windSpeed = getIntent().getDoubleExtra("windSpeed", -1); windFrom = getIntent().getDoubleExtra("windFrom", 0); windGust = getIntent().getDoubleExtra("windGust", 0); decl = getIntent().getDoubleExtra("decl", 0); scale = getIntent().getDoubleExtra("scale", 1); scaleSd = getIntent().getDoubleExtra("scaleSd", 0.01);
+        if (getIntent().getStringExtra("windNote") != null) windNote = getIntent().getStringExtra("windNote");
         if (survey) { scanWanted = true; scanTarget = 900; stride = 4; }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout root = new FrameLayout(this);
@@ -135,6 +194,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         top.setBackgroundColor(0x99000000);
         title = text(22, true); hint = text(15, false);
         top.addView(title); top.addView(hint);
+        topBox = top;
         root.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         LinearLayout bot = new LinearLayout(this);
@@ -159,11 +219,11 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 case 0:
                     title.setText(survey ? "① 그린 앞 끝을 찍어요" : "① 공을 찍어요");
                     if ("lie".equals(mode)) { title.setText("① 공을 찍어요"); }
-                    hint.setText(survey ? "페어웨이 쪽 그린 끝(관리자 지도의 '그린 앞')에 ＋를 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." : "공 뒤에 서서 화면 가운데 ＋를 공에 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." + (scanWanted && depthOn ? "\n노란 선 = 능선 · 파란 선 = 골 · 가는 줄 = 등고선" : ""));
-                    mainBtn.setText(survey ? "📍  앞 끝 찍기" : "⚪  공 찍기"); sideBtn.setText("그만하기"); break;
+                    hint.setText(survey ? "페어웨이 쪽 그린 끝(관리자 지도의 '그린 앞')에 ＋를 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." : "공 뒤에 서서 화면 가운데 ＋를 공에 맞춰요.\n바닥을 못 찾으면 휴대폰을 천천히 좌우로 움직여요." + (surfMsg.isEmpty() ? "" : "\n" + surfMsg));
+                    mainBtn.setText(survey ? "📍  앞 끝 찍기" : "⚪  공 찍기"); sideBtn.setText(holeA != null ? "⛳  홀도 다시 찍기" : "그만하기"); break;
                 case 1:
                     title.setText(survey ? "② 그린 뒤 끝을 찍어요" : "② 홀(컵)을 찍어요");
-                    hint.setText(survey ? "그린 반대편 끝(관리자 지도의 '그린 뒤')에 ＋를 맞춰요. 멀면 걸어가서 찍어도 돼요." : "이제 ＋를 홀 한가운데에 맞춰요.");
+                    hint.setText(survey ? "그린 반대편 끝(관리자 지도의 '그린 뒤')에 ＋를 맞춰요. 멀면 걸어가서 찍어도 돼요." : "이제 ＋를 홀 한가운데에 맞춰요." + (surfMsg.isEmpty() ? "" : "\n" + surfMsg));
                     mainBtn.setText(survey ? "📍  뒤 끝 찍기" : "⛳  홀 찍기"); sideBtn.setText("↩  공 다시 찍기");
                     if ("lie".equals(mode)) { title.setText("② 칠 방향을 찍어요"); hint.setText("공 앞 1~2m, 깃발 쪽 땅에 ＋를 맞춰요."); mainBtn.setText("🎯  방향 찍기"); }
                     break;
@@ -176,7 +236,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 case 4:
                     title.setText("lie".equals(mode) ? "AR 라이" : "AR 그린 읽기");
                     hint.setText(ovInfo.isEmpty() ? "계산 중…" : ovInfo);
-                    mainBtn.setText("↻  다시 재기"); sideBtn.setText("닫기"); break;
+                    mainBtn.setText("lie".equals(mode) ? "↻  다시 재기" : "⚪  공만 다시 찍기 (홀은 그대로)"); sideBtn.setText("닫기"); break;
                 default:
                     title.setText("다 됐어요!"); hint.setText(""); break;
             }
@@ -185,15 +245,18 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
 
     private void onMain() {
         if (step == 4) { // 다시 재기: 같은 AR 세션에서 처음부터
-            if (ballA != null) ballA.detach(); if (holeA != null) holeA.detach(); ballA = holeA = null;
+            if (ballA != null) ballA.detach(); ballA = null;
+            if ("lie".equals(mode) && holeA != null) { holeA.detach(); holeA = null; } // 그린에서는 홀을 그대로 둠 → 친 뒤 공만 찍으면 바로 다시 계산
             ov = null; ovInfo = ""; nPts = 0; scanFrames = 0; finishReq = false; step = 0; showStep(); return;
         }
+        samples.clear(); tapTries = 0;
         if (step == 0) pendingTap = 0;
         else if (step == 1) pendingTap = 1;
         else if (step == 2) finishReq = true;
     }
     private void onSide() {
         if (step == 4) { Intent d = new Intent(); d.putExtra("closed", true); setResult(RESULT_OK, d); finish(); return; }
+        if (step == 0 && holeA != null) { holeA.detach(); holeA = null; showStep(); return; }
         if (step == 0) { setResult(RESULT_CANCELED); finish(); }
         else if (step == 1) { step = 0; showStep(); }
         else if (step == 2 && survey) { setResult(RESULT_CANCELED); finish(); }
@@ -228,12 +291,17 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         try { session.resume(); } catch (Exception e) { fail("카메라를 열지 못했어요: " + e.getMessage()); return; }
         glView.onResume();
         geometryChanged = true;
-        if (step == 0) showStep(); // 깊이를 쓸 수 있는지 알게 된 뒤 안내를 다시
+        SensorManager sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        Sensor rs = sm == null ? null : sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR); if (rs == null && sm != null) rs = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+        if (rs != null) sm.registerListener(tilt, rs, SensorManager.SENSOR_DELAY_GAME);
+        Sensor cs = sm == null ? null : sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR); compassOnly = rs != null && rs == cs;
+        if (cs != null && !compassOnly) sm.registerListener(tilt, cs, SensorManager.SENSOR_DELAY_GAME);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        SensorManager sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE); if (sm != null) sm.unregisterListener(tilt);
         if (session != null) { glView.onPause(); session.pause(); }
     }
 
@@ -302,18 +370,26 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             drawBackground();
             Camera cam = frame.getCamera();
             boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
+            { int i = (int) (poseN % poseT.length); poseT[i] = tracking ? frame.getTimestamp() : 0; cam.getPose().toMatrix(poseM[i], 0); poseN++; }
             cam.getProjectionMatrix(proj, 0, 0.05f, 50f);
             cam.getViewMatrix(view, 0);
             Matrix.multiplyMM(vp, 0, proj, 0, view, 0);
 
+            north(cam, tracking);
             int tap = pendingTap;
+            if (step < 2 && tracking && (tap >= 0 || aimNo++ % 4 == 0)) takeAim(frame, cam); else if (!tracking) { aim = aimPx = null; aimBall = false; }
             if (tap >= 0) {
-                pendingTap = -1;
+                // 12장을 재서 가운데 값 (한 장보다 정확 · 튀는 값 무시) · 못 찾으면 0.7초쯤까지 기다림
+                if (tracking && aim != null) samples.add(aim);
+                if (tracking && samples.size() < 12 && ++tapTries < 40) tap = -1; else pendingTap = -1;
+            }
+            if (tap >= 0) {
                 if (!tracking) toastUi("휴대폰을 천천히 움직여 바닥을 비춰 주세요");
                 else {
-                    Anchor a = hitCenter(frame);
+                    Anchor a = null;
+                    if (samples.size() >= 4) { float[] p = median(samples); float e = (float) Math.hypot(spread(samples, p), aimErr); if (tap == 0) errBall = e; else errHole = e; a = session.createAnchor(Pose.makeTranslation(p)); }
                     if (a == null) toastUi("여기서는 바닥을 못 찾았어요 · 조금 움직여서 다시 눌러요");
-                    else if (tap == 0) { if (ballA != null) ballA.detach(); ballA = a; step = 1; buzz(); showStep(); }
+                    else if (tap == 0) { if (ballA != null) ballA.detach(); ballA = a; buzz(); if (holeA != null && scanWanted) { step = 2; nPts = 0; scanFrames = 0; } else step = 1; showStep(); }
                     else {
                         if (holeA != null) holeA.detach(); holeA = a; buzz();
                         if (scanWanted) { step = 2; nPts = 0; scanFrames = 0; showStep(); }
@@ -329,53 +405,93 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             }
             if (finishReq && ballA != null && holeA != null && step != 3 && step != 4) { step = 3; showStep(); writeResult(); return; }
             if (step == 4) { surfLines = null; liveFrame(frame, cam, ov); }
-            else if (step < 3 && scanWanted && !survey && depthOn) { if (tracking) surfaceFrame(frame, cam); liveFrame(frame, cam, tracking ? surfLines : null); }
+            else if (step < 3 && scanWanted && !survey) {
+                if (!tracking) surfLines = null; else if (depthOn) surfaceFrame(frame, cam);
+                SurfaceLines.Lines sl = surfLines; boolean real = sl != null && sl.w.length > 0;
+                if (real) liveFrame(frame, cam, sl); else floorFrame();
+                surfStatus(cam, tracking, real);
+            }
+            overlay.aim(aimPx, aimBall, aimText(cam)); windDial();
             overlay.update(project(ballA), project(holeA), tracking, step);
         } catch (Throwable e) {
             // 카메라가 잠깐 끊기는 경우 등 → 다음 프레임에서 다시
         }
     }
 
-    // 화면 가운데 바닥 찾기 (평면 > 깊이 점 > 표면 방향이 있는 점)
-    private Anchor hitCenter(Frame frame) {
+    // ⚪ 조준점 재기: 공을 찍는 단계에서는 가운데 둘레에서 공을 자동으로 찾아 그 중심으로 · 공 높이 때문에 멀리 찍히는 것(1~3cm)을 바로잡음
+    private void takeAim(Frame frame, Camera cam) {
+        float x = viewW / 2f, y = viewH / 2f; aimBall = false; float[] cp = cam.getPose().getTranslation(), g = hitAt(frame, x, y);
+        if (step == 0 && g != null) {
+            float[] b = findBall(frame, cam, g, cp);
+            if (b != null) { float[] g2 = hitAt(frame, b[0], b[1]); if (g2 != null) { g = g2; x = b[0]; y = b[1]; aimBall = true; } }
+            float[] s = depthOn ? surface.land(cp, g, aimBall ? BallFinder.BALL_R : 0) : null; // 공이 자동으로 안 잡히면 ＋는 땅을 가리킨 것으로 봄
+            aimErr = s == null ? 0.01f : s[3]; g = s != null ? new float[]{s[0], s[1], s[2]} : aimBall ? BallFinder.underBall(cp, g) : g;
+        } else if (g != null) { float[] s = depthOn ? surface.land(cp, g, 0) : null; aimErr = s == null ? 0.01f : s[3]; if (s != null) g = new float[]{s[0], s[1], s[2]}; }
+        aim = g; aimPx = g == null ? null : new float[]{x, y};
+    }
+    private float[] findBall(Frame frame, Camera cam, float[] g, float[] c) {
+        Image img = null;
+        try {
+            float dist = (float) Math.sqrt((g[0] - c[0]) * (g[0] - c[0]) + (g[1] - c[1]) * (g[1] - c[1]) + (g[2] - c[2]) * (g[2] - c[2])); if (dist > 4f) return null;
+            img = frame.acquireCameraImage(); int w = img.getWidth(), h = img.getHeight(), rs = img.getPlanes()[0].getRowStride(); ByteBuffer buf = img.getPlanes()[0].getBuffer();
+            if (luma == null || luma.length != w * h) luma = new byte[w * h];
+            for (int v = 0; v < h; v++) { buf.position(v * rs); buf.get(luma, v * w, w); }
+            FloatBuffer in = floats(new float[]{viewW / 2f, viewH / 2f, viewW * 0.68f, viewH / 2f}), out = floats(new float[4]); frame.transformCoordinates2d(Coordinates2d.VIEW, in, Coordinates2d.IMAGE_PIXELS, out);
+            float px = out.get(0), py = out.get(1), search = (float) Math.hypot(out.get(2) - px, out.get(3) - py), r = cam.getImageIntrinsics().getFocalLength()[0] * BallFinder.BALL_R / dist;
+            float[] b = BallFinder.find(luma, w, h, px, py, search, r); if (b == null) return null;
+            FloatBuffer i2 = floats(new float[]{b[0], b[1]}), o2 = floats(new float[2]); frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, i2, Coordinates2d.VIEW, o2);
+            return new float[]{o2.get(0), o2.get(1)};
+        } catch (Exception e) { return null; } finally { if (img != null) img.close(); }
+    }
+    private static float[] median(List<float[]> s) { float[] o = new float[3]; for (int a = 0; a < 3; a++) { float[] v = new float[s.size()]; for (int i = 0; i < v.length; i++) v[i] = s.get(i)[a]; Arrays.sort(v); o[a] = (v[(v.length - 1) / 2] + v[v.length / 2]) / 2; } return o; }
+    private static float spread(List<float[]> s, float[] m) { float[] v = new float[s.size()]; for (int i = 0; i < v.length; i++) { float[] q = s.get(i); v[i] = (float) Math.sqrt((q[0] - m[0]) * (q[0] - m[0]) + (q[1] - m[1]) * (q[1] - m[1]) + (q[2] - m[2]) * (q[2] - m[2])); } Arrays.sort(v); return v[v.length / 2] * 1.5f; }
+    // 거리 예상 오차: 찍을 때 실제로 잰 흔들림·표면 오차 + 폰 AR의 거리 비율 오차(줄자로 맞추면 그 결과, 아니면 약 1%) + 가운데를 맞춘 오차(0.5cm씩)
+    private float distErr(float D, float e2) { return (float) Math.sqrt(errBall * errBall + e2 * e2 + (float) (scaleSd * scaleSd) * D * D + 0.00005f); }
+    // 조준점 옆 글자: 지금 가리키는 곳까지 거리를 바로바로
+    private String aimText(Camera cam) {
+        float[] a = aim; if (a == null || step > 1) return null; float[] c = cam.getPose().getTranslation(); Anchor ref = step == 1 ? ballA : holeA;
+        String s = step == 0 ? (aimBall ? "✔ 공 인식 · " : "") + String.format(Locale.KOREA, "나에게서 %.2fm", Math.hypot(a[0] - c[0], a[2] - c[2])) : "";
+        if (ref != null) { Pose p = ref.getPose(); double D = scale * Math.hypot(a[0] - p.tx(), a[2] - p.tz()), up = (step == 1 ? a[1] - p.ty() : p.ty() - a[1]) * 100; if (D > 0.05) s += (s.isEmpty() ? "" : "\n") + String.format(Locale.KOREA, "%s %.2fm ±%.0fcm · %s%.1fcm", step == 1 ? "공에서" : "홀까지", D, distErr((float) D, step == 1 ? aimErr : errHole) * 100, up >= 0 ? "⬆" : "⬇", Math.abs(up)); }
+        return s;
+    }
+    private void north(Camera cam, boolean tracking) {
+        float[] R = compassR; if (R == null) return;
+        double e = -R[2], n = -R[5], hz = Math.hypot(e, n), mag = Math.atan2(e, n);
+        if (!tracking) { if (hz > 0.3) camTrue = Math.toDegrees(mag) + decl; return; }
+        float[] m = new float[16]; cam.getPose().toMatrix(m, 0); double yaw = Math.atan2(-m[8], m[10]);
+        if (hz > 0.3) { double k = 1.0 / Math.min(++nN, 150), d = mag - yaw; nSin += (Math.sin(d) - nSin) * k; nCos += (Math.cos(d) - nCos) * k; }
+        if (nN > 0) camTrue = Math.toDegrees(yaw + Math.atan2(nSin, nCos)) + decl;
+    }
+    private void windDial() {
+        if (windSpeed < 0 || Double.isNaN(camTrue)) { overlay.wind(null, 0, 0, 0); return; }
+        String[] N16 = {"북", "북북동", "북동", "동북동", "동", "동남동", "남동", "남남동", "남", "남남서", "남서", "서남서", "서", "서북서", "북서", "북북서"};
+        String t = String.format(Locale.KOREA, "%.1fm/s", windSpeed) + "\n" + N16[(int) Math.round(windFrom / 22.5) % 16] + "풍 " + Math.round(windFrom) + "°" + (windGust > windSpeed ? String.format(Locale.KOREA, "\n돌풍 %.1f", windGust) : "") + (compassErr > 20 ? "\n나침반 ±" + Math.round(compassErr) + "°" : "") + (windNote.isEmpty() ? "" : "\n" + windNote);
+        overlay.wind(t, (float) (windFrom + 180 - camTrue), (float) -camTrue, topBox.getBottom());
+    }
+
+    // 화면의 한 점이 닿는 바닥 (평면 > 깊이 점 > 표면 방향이 있는 점)
+    private float[] hitAt(Frame frame, float px, float py) {
         HitResult best = null; int rank = 9;
-        for (HitResult hit : frame.hitTest(viewW / 2f, viewH / 2f)) {
+        for (HitResult hit : frame.hitTest(px, py)) {
             Trackable t = hit.getTrackable(); int r = 9;
             if (t instanceof Plane && ((Plane) t).isPoseInPolygon(hit.getHitPose())) r = 0;
             else if (t instanceof DepthPoint) r = 1;
             else if (t instanceof Point && ((Point) t).getOrientationMode() == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL) r = 2;
             if (r < rank) { rank = r; best = hit; }
         }
-        return best == null ? null : best.createAnchor();
+        return best == null ? null : best.getHitPose().getTranslation();
     }
 
     // 높이 점 모으기: 깊이 영상(가능하면) 또는 화면 격자 hit test
     private void collect(Frame frame, Camera cam) {
         if (depthOn) {
-            Image img = null;
-            try {
-                img = frame.acquireDepthImage16Bits();
-                int w = img.getWidth(), h = img.getHeight();
-                Image.Plane p = img.getPlanes()[0];
-                ByteBuffer buf = p.getBuffer().order(ByteOrder.nativeOrder());
-                int rs = p.getRowStride(), ps = p.getPixelStride();
-                CameraIntrinsics k = cam.getTextureIntrinsics();
-                float[] f = k.getFocalLength(), c = k.getPrincipalPoint(); int[] dim = k.getImageDimensions();
-                float fx = f[0] * w / dim[0], fy = f[1] * h / dim[1], cx = c[0] * w / dim[0], cy = c[1] * h / dim[1];
-                Pose pose = cam.getPose(); // 영상 읽는 방향 기준 (깊이 영상과 같은 방향)
-                float[] q = new float[3];
-                for (int v = 1; v < h; v += stride) for (int u = 1; u < w; u += stride) {
-                    int mm = buf.getShort(v * rs + u * ps) & 0xFFFF;
-                    if (mm < 250 || mm > 5000) continue;
-                    float d = mm / 1000f;
-                    q[0] = d * (u - cx) / fx; q[1] = d * (cy - v) / fy; q[2] = -d;
-                    float[] wpt = pose.transformPoint(q);
-                    if (!add(wpt[0], wpt[1], wpt[2])) break;
-                }
-                scanFrames++;
-            } catch (Exception ignored) {
-                // 깊이가 아직 준비 안 됨 (처음 몇 프레임)
-            } finally { if (img != null) img.close(); }
+            Shot q = shot(frame, cam, scanTs); if (q == null) return; scanTs = q.ts; float[] m = q.m; // 같은 깊이 영상을 두 번 세지 않음
+            for (int v = 1; v < q.h; v += stride) for (int u = 1; u < q.w; u += stride) {
+                float d = q.d[v * q.w + u]; if (d < 0.25f || d > 5f || (q.c != null && q.c[v * q.w + u] < 0.3f)) continue;
+                float x = d * (u - q.cx) / q.fx, y = d * (q.cy - v) / q.fy, z = -d;
+                if (!add(m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14])) break;
+            }
+            scanFrames++;
         } else {
             for (int j = 1; j <= 9; j++) for (int i = 1; i <= 6; i++) {
                 for (HitResult hit : frame.hitTest(viewW * i / 7f, viewH * j / 10f)) {
@@ -406,13 +522,13 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             float[][] W = new float[n][]; int[] C = new int[n]; float[] Wd = new float[n]; boolean[] Ds = new boolean[n];
             for (int i = 0; i < n; i++) {
                 JSONObject o = L.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float[] w = new float[q.length()];
-                for (int k = 0; k + 2 < q.length(); k += 3) { float x = (float) q.getDouble(k), y = (float) q.getDouble(k + 1), z = (float) q.getDouble(k + 2); w[k] = b.tx() + x * rx + y * fx; w[k + 1] = b.ty() + z; w[k + 2] = b.tz() + x * rz + y * fz; }
+                for (int k = 0; k + 2 < q.length(); k += 3) { float x = (float) (q.getDouble(k) / scale), y = (float) (q.getDouble(k + 1) / scale), z = (float) (q.getDouble(k + 2) / scale); w[k] = b.tx() + x * rx + y * fx; w[k + 1] = b.ty() + z; w[k + 2] = b.tz() + x * rz + y * fz; }
                 W[i] = w; C[i] = color(o.optJSONArray("c"), 0xCCFFFFFF); Wd[i] = (float) o.optDouble("w", 2); Ds[i] = o.optBoolean("dash", false);
             }
             JSONArray B = d.optJSONArray("labels"); int m = B == null ? 0 : B.length();
             float[][] LW = new float[m][3]; String[] LT = new String[m]; int[] LC = new int[m];
             for (int i = 0; i < m; i++) {
-                JSONObject o = B.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float x = (float) q.getDouble(0), y = (float) q.getDouble(1), z = (float) q.getDouble(2);
+                JSONObject o = B.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float x = (float) (q.getDouble(0) / scale), y = (float) (q.getDouble(1) / scale), z = (float) (q.getDouble(2) / scale);
                 LW[i] = new float[]{b.tx() + x * rx + y * fx, b.ty() + z, b.tz() + x * rz + y * fz}; LT[i] = o.optString("t"); LC[i] = color(o.optJSONArray("c"), 0xE6000000);
             }
             ov = new SurfaceLines.Lines(W, C, Wd, Ds, LW, LT, LC); ovInfo = d.optString("info", "");
@@ -426,9 +542,9 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     }
     // 매 화면: 세계 좌표 → 화면 · 카메라 기준 깊이와 깊이 영상(실제 사물까지 거리)을 비교해 사물 뒤면 숨김
     private void liveFrame(Frame frame, Camera cam, SurfaceLines.Lines ln) {
-        if (ln == null) { overlay.setLive(null, null, null); return; }
+        if (ln == null) { overlay.setLive(null, null, null, null); return; }
         float[][] W = ln.w, LW = ln.lw;
-        if (depthOn && (frameNo++ % 2 == 0)) {
+        if (depthOn && (occNo++ % 2 == 0)) {
             Image img = null;
             try {
                 img = frame.acquireDepthImage16Bits();
@@ -441,14 +557,13 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         }
         int nv = 0; for (float[] w : W) nv += w.length / 3; int nl = LW == null ? 0 : LW.length;
         float[] scr = new float[(nv + nl) * 2], cz = new float[nv + nl]; boolean[] front = new boolean[nv + nl];
-        float[] in = new float[4], out = new float[4], vv = new float[4]; int k = 0;
+        float[] P = vp, Q = view; int k = 0;
         for (int pass = 0; pass < 2; pass++) {
             float[][] src = pass == 0 ? W : LW; if (src == null) continue;
             for (float[] w : src) for (int i = 0; i + 2 < w.length; i += 3) {
-                in[0] = w[i]; in[1] = w[i + 1]; in[2] = w[i + 2]; in[3] = 1f;
-                Matrix.multiplyMV(out, 0, vp, 0, in, 0); Matrix.multiplyMV(vv, 0, view, 0, in, 0);
-                front[k] = out[3] > 0.05f; cz[k] = -vv[2];
-                scr[k * 2] = front[k] ? (out[0] / out[3] + 1f) / 2f * viewW : -1; scr[k * 2 + 1] = front[k] ? (1f - out[1] / out[3]) / 2f * viewH : -1;
+                float x = w[i], y = w[i + 1], z = w[i + 2], o0 = P[0] * x + P[4] * y + P[8] * z + P[12], o1 = P[1] * x + P[5] * y + P[9] * z + P[13], o3 = P[3] * x + P[7] * y + P[11] * z + P[15];
+                front[k] = o3 > 0.05f; cz[k] = -(Q[2] * x + Q[6] * y + Q[10] * z + Q[14]);
+                scr[k * 2] = front[k] ? (o0 / o3 + 1f) / 2f * viewW : -1; scr[k * 2 + 1] = front[k] ? (1f - o1 / o3) / 2f * viewH : -1;
                 k++;
             }
         }
@@ -470,27 +585,42 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 }
             }
         }
-        overlay.setLive(scr, vis, ln);
+        overlay.setLive(scr, vis, cz, ln);
     }
-    // 새 깊이 영상이 올 때마다(최대 초당 8번) 표면 선을 다시 계산 · 그 사이에는 세계 좌표 그대로 투영해서 표면에 붙어 있음
+    // 재기 전 바닥 선: 휴대폰 기울기만으로 투영 (센서 좌표 x 동 · y 북 · z 위 → GL 좌표 x · y 위 · −z 앞). 화면은 세로 고정
+    private void floorFrame() {
+        float[] R = tiltR; if (R == null) { overlay.setLive(null, null, null, null); return; }
+        int n = 0; for (float[] w : floor.w) n += w.length / 3;
+        float[] scr = new float[n * 2], cz = new float[n]; boolean[] vis = new boolean[n]; int k = 0;
+        for (float[] w : floor.w) for (int i = 0; i + 2 < w.length; i += 3, k++) {
+            float e = w[i], no = -w[i + 2], u = w[i + 1];
+            float x = R[0] * e + R[3] * no + R[6] * u, y = R[1] * e + R[4] * no + R[7] * u, z = R[2] * e + R[5] * no + R[8] * u; // 기기 좌표 = Rᵀ·세계
+            cz[k] = -z; if (cz[k] < 0.1f) continue;
+            vis[k] = true;
+            scr[k * 2] = ((proj[0] * x + proj[8] * z) / -z + 1f) / 2f * viewW; scr[k * 2 + 1] = (1f - (proj[5] * y + proj[9] * z) / -z) / 2f * viewH;
+        }
+        overlay.setLive(scr, vis, cz, floor);
+    }
+    // 지금 선이 무엇인지 · 안 잡히면 왜 그런지 알려 줌 (글자가 깜빡이지 않게 0.8초에 한 번까지)
+    private void surfStatus(Camera cam, boolean tracking, boolean real) {
+        String s;
+        if (real) s = "✔ 실제 표면에 맞췄어요 · 노랑 = 능선 · 진한 파랑 = 골" + (surfLines != null && surfLines.step > 0 ? String.format(Locale.KOREA, "\n등고선 간격 %s (굵은 줄은 5줄마다) · 오래 비출수록 정밀해져요", surfLines.step < 0.0099f ? "0.5cm" : Math.round(surfLines.step * 100) + "cm") : "\n평평해서 등고선 대신 격자를 깔았어요");
+        else if (!tracking) {
+            TrackingFailureReason r = cam.getTrackingFailureReason();
+            s = "지금은 평평하다고 보고 그린 선이에요\n" + (r == TrackingFailureReason.INSUFFICIENT_LIGHT ? "▶ 어두워요. 더 밝은 곳에서 비춰 주세요"
+                : r == TrackingFailureReason.EXCESSIVE_MOTION ? "▶ 너무 빨라요. 천천히 움직여 주세요"
+                : r == TrackingFailureReason.INSUFFICIENT_FEATURES ? "▶ 무늬가 적어요. 조금 물러나 주변 물건도 함께 비춰 주세요"
+                : r == TrackingFailureReason.CAMERA_UNAVAILABLE ? "▶ 다른 앱이 카메라를 쓰고 있어요" : "▶ 렌즈를 가리지 말고 옆으로 천천히 움직여 주세요");
+        } else s = depthOn ? "지금은 평평하다고 보고 그린 선이에요\n▶ 굴곡을 재는 중 · 옆으로 천천히 움직여 주세요" : "이 휴대폰은 굴곡을 바로 못 재서 평평하게 그려요 · 공·홀을 찍으면 기울기를 재요";
+        long now = System.nanoTime(); if (s.equals(surfMsg) || now - msgAt < 800_000_000L) return;
+        surfMsg = s; msgAt = now; if (step < 2) showStep();
+    }
+    // 새 깊이 영상이 올 때마다(최대 초당 20번) 높이 지도에 쌓고, 선은 0.3초마다 다시 계산 · 그 사이에는 세계 좌표 그대로 투영해서 표면에 붙어 있음
     private void surfaceFrame(Frame frame, Camera cam) {
-        long now = System.nanoTime(); if (surfBusy || now - surfAt < 120_000_000L) return;
-        Image img = null;
-        try {
-            img = frame.acquireDepthImage16Bits();
-            if (img.getTimestamp() == depthTs) return;
-            depthTs = img.getTimestamp(); surfAt = now;
-            int w = img.getWidth(), h = img.getHeight(); Image.Plane pl = img.getPlanes()[0];
-            ByteBuffer buf = pl.getBuffer().order(ByteOrder.nativeOrder()); int rs = pl.getRowStride(), ps = pl.getPixelStride();
-            final float[] dm = new float[w * h];
-            for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) dm[v * w + u] = (buf.getShort(v * rs + u * ps) & 0xFFFF) / 1000f;
-            CameraIntrinsics k = cam.getTextureIntrinsics(); float[] f = k.getFocalLength(), c = k.getPrincipalPoint(); int[] dim = k.getImageDimensions();
-            final float[] m = new float[16]; cam.getPose().toMatrix(m, 0);
-            final float fx = f[0] * w / dim[0], fy = f[1] * h / dim[1], cx = c[0] * w / dim[0], cy = c[1] * h / dim[1];
-            surfBusy = true;
-            surfPool.execute(() -> { try { surfLines = surface.compute(dm, w, h, fx, fy, cx, cy, m); } catch (RuntimeException ignored) { } finally { surfBusy = false; } });
-        } catch (Exception ignored) { // 깊이가 아직 준비 안 됨 (처음 몇 프레임)
-        } finally { if (img != null) img.close(); }
+        long now = System.nanoTime(); if (surfBusy || now - surfAt < 50_000_000L) return;
+        final Shot q = shot(frame, cam, depthTs); if (q == null) return; // 깊이가 아직 없거나 같은 장
+        depthTs = q.ts; surfAt = now; final boolean draw = now - linesAt > 300_000_000L; if (draw) linesAt = now; surfBusy = true;
+        surfPool.execute(() -> { try { surface.add(q.d, q.c, q.w, q.h, q.fx, q.fy, q.cx, q.cy, q.m); if (draw) surfLines = surface.lines(q.m); } catch (RuntimeException ignored) { } finally { surfBusy = false; } });
     }
 
     private void writeResult() {
@@ -500,10 +630,13 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             sb.append("{\"ok\":true,\"kind\":\"").append(depthOn ? "depth" : "plane").append("\",\"frames\":").append(scanFrames)
               .append(",\"ball\":{\"x\":").append(b.tx()).append(",\"y\":").append(b.ty()).append(",\"z\":").append(b.tz())
               .append("},\"hole\":{\"x\":").append(h.tx()).append(",\"y\":").append(h.ty()).append(",\"z\":").append(h.tz())
-              .append("},\"points\":[");
+              .append('}');
+            float dx = h.tx() - b.tx(), dz = h.tz() - b.tz(); sb.append(",\"err\":").append(distErr((float) (scale * Math.hypot(dx, dz)), errHole));
+            if (nN > 20) sb.append(",\"brg\":").append(((Math.toDegrees(Math.atan2(dx, -dz) + Math.atan2(nSin, nCos)) + decl) % 360 + 360) % 360); // 공→홀 진북 방위
+            sb.append(",\"points\":[");
             for (int i = 0; i < nPts * 3; i++) {
                 if (i > 0) sb.append(',');
-                sb.append(Math.round(pts[i] * 1000f) / 1000f);
+                sb.append(Math.round(pts[i] * 10000f) / 10000f);
             }
             sb.append("]}");
             if (live) { // 앱이 높이 지도·퍼팅 길을 계산해 선을 보내 줌 (overlay) · 화면은 닫지 않음
@@ -595,21 +728,57 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             line.setColor(Color.parseColor("#FFD23F")); line.setStrokeWidth(8f);
         }
         void update(float[] b, float[] h, boolean tracking, int step) { this.b = b; this.h = h; this.tracking = tracking; this.step = step; postInvalidate(); }
-        private static final class Live { final float[] s; final boolean[] v; final SurfaceLines.Lines l; Live(float[] s, boolean[] v, SurfaceLines.Lines l) { this.s = s; this.v = v; this.l = l; } }
+        private volatile float[] ap; private volatile boolean ab; private volatile String at, wt; private volatile float wa, na, wy;
+        void aim(float[] p, boolean ball, String t) { ap = p; ab = ball; at = t; }
+        void wind(String t, float a, float n, float y) { wt = t; wa = a; na = n; wy = y; }
+        private void box(Canvas c, String t, float x, float y, float size, int col) { // 여러 줄 글자 (x = 가운데 · y = 위)
+            float d = getResources().getDisplayMetrics().density; tp.setColor(Color.WHITE); tp.setTextSize(size * d); tp.setFakeBoldText(true); String[] L = t.split("\n"); float w = 0; for (String s : L) w = Math.max(w, tp.measureText(s)); float lh = size * 1.35f * d;
+            bg.setColor(col); c.drawRoundRect(x - w / 2 - 8 * d, y, x + w / 2 + 8 * d, y + lh * L.length + 6 * d, 10 * d, 10 * d, bg); for (int i = 0; i < L.length; i++) c.drawText(L[i], x - tp.measureText(L[i]) / 2, y + lh * (i + 0.85f) + 2 * d, tp);
+        }
+        // 🌬️ 바람 나침반: 화살표 = 지금 보는 방향 기준으로 바람이 밀어 가는 쪽 · N = 진북
+        private void drawWind(Canvas c) {
+            String t = wt; if (t == null) return; float d = getResources().getDisplayMetrics().density, r = 30 * d, x = getWidth() - 58 * d, y = wy + 44 * d;
+            bg.setColor(0x99101814); c.drawCircle(x, y, r + 6 * d, bg); lp.setPathEffect(null); lp.setStyle(Paint.Style.STROKE); lp.setStrokeWidth(1.4f * d); lp.setColor(0xAAFFFFFF); c.drawCircle(x, y, r, lp);
+            c.save(); c.rotate(na, x, y); for (int i = 0; i < 16; i++) { c.drawLine(x, y - r, x, y - r + (i % 4 == 0 ? 6 : 3) * d, lp); c.rotate(22.5f, x, y); } tp.setTextSize(10 * d); tp.setFakeBoldText(true); tp.setColor(0xFFFF8A7A); c.drawText("N", x - tp.measureText("N") / 2, y - r + 15 * d, tp); c.restore();
+            c.save(); c.rotate(wa, x, y); Path p = new Path(); p.moveTo(x, y - r + 3 * d); p.lineTo(x + 9 * d, y + 2 * d); p.lineTo(x + 2.5f * d, y - 1 * d); p.lineTo(x + 2.5f * d, y + r - 5 * d); p.lineTo(x - 2.5f * d, y + r - 5 * d); p.lineTo(x - 2.5f * d, y - 1 * d); p.lineTo(x - 9 * d, y + 2 * d); p.close(); bg.setColor(0xFF7FE0FF); c.drawPath(p, bg); c.restore();
+            box(c, t, x, y + r + 9 * d, 11.5f, 0x99101814);
+        }
+        private static final class Live { final float[] s, z; final boolean[] v; final SurfaceLines.Lines l; Live(float[] s, boolean[] v, float[] z, SurfaceLines.Lines l) { this.s = s; this.v = v; this.z = z; this.l = l; } }
         private volatile Live live; // 점·보임·선을 한 묶음으로 (다른 스레드가 바꿔도 짝이 맞게)
         private final Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG), tp = new Paint(Paint.ANTI_ALIAS_FLAG), bg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        void setLive(float[] scr, boolean[] vis, SurfaceLines.Lines l) { live = l == null ? null : new Live(scr, vis, l); postInvalidate(); }
+        void setLive(float[] scr, boolean[] vis, float[] z, SurfaceLines.Lines l) { live = l == null ? null : new Live(scr, vis, z, l); postInvalidate(); }
+        private static final float[] FADE = {1f, 0.75f, 0.45f}, THIN = {1.15f, 0.95f, 0.7f};
+        private static int band(float z) { return z < 1.6f ? 0 : z < 3.2f ? 1 : 2; }
+        // 점들을 꺾이지 않는 곡선으로 (가운데 점끼리 잇는 2차 곡선)
+        private static void curve(Path p, float[] S, int a, int b) {
+            p.moveTo(S[a * 2], S[a * 2 + 1]);
+            for (int i = a + 1; i < b; i++) p.quadTo(S[i * 2], S[i * 2 + 1], (S[i * 2] + S[i * 2 + 2]) / 2, (S[i * 2 + 1] + S[i * 2 + 3]) / 2);
+            p.lineTo(S[b * 2], S[b * 2 + 1]);
+        }
         private void drawLive(Canvas c) {
             Live o = live; if (o == null) return;
             float[] S = o.s; boolean[] V = o.v; float[][] W = o.l.w; int[] C = o.l.c; float[] Wd = o.l.wd; boolean[] Ds = o.l.dash;
-            lp.setStyle(Paint.Style.STROKE); lp.setStrokeCap(Paint.Cap.ROUND);
-            int k = 0;
-            for (int li = 0; li < W.length; li++) {
-                int n = W[li].length / 3;
-                lp.setColor(C[li]); lp.setStrokeWidth(Wd[li] * getResources().getDisplayMetrics().density);
-                lp.setPathEffect(Ds[li] ? new DashPathEffect(new float[]{18f, 14f}, 0) : null);
-                for (int i = 1; i < n; i++) { int a = k + i - 1, b2 = k + i; if (V[a] && V[b2]) c.drawLine(S[a * 2], S[a * 2 + 1], S[b2 * 2], S[b2 * 2 + 1], lp); }
-                k += n;
+            lp.setStyle(Paint.Style.STROKE); lp.setStrokeCap(Paint.Cap.ROUND); lp.setStrokeJoin(Paint.Join.ROUND);
+            // 같은 모양의 선을 한 길(Path)로 모아 한 번에 칠함 → 반투명 선의 마디가 겹쳐 진해지지 않음 · 멀수록 가늘고 옅게
+            float den = getResources().getDisplayMetrics().density; float[] Z = o.z; int k = 0;
+            Path[] halo = {new Path(), new Path(), new Path()}; Map<String, Path[]> by = new LinkedHashMap<>(); Map<String, Integer> first = new LinkedHashMap<>();
+            for (int li = W.length - 1; li >= 0; li--) k += W[li].length / 3;
+            for (int li = W.length - 1; li >= 0; li--) { // 뒤(격자)부터 → 능선·퍼팅 길이 위로
+                int n = W[li].length / 3; k -= n;
+                String key = C[li] + "/" + Wd[li] + "/" + Ds[li]; Path[] ps = by.get(key);
+                if (ps == null) { by.put(key, ps = new Path[]{new Path(), new Path(), new Path()}); first.put(key, li); }
+                for (int i = 0; i < n; ) {
+                    if (!V[k + i]) { i++; continue; }
+                    int e = i, b = band(Z[k + i]); while (e + 1 < n && V[k + e + 1]) { e++; if (band(Z[k + e]) != b) break; }
+                    if (e == i) { i++; continue; }
+                    curve(ps[b], S, k + i, k + e); if (Wd[li] < 4.5f && !Ds[li]) curve(halo[b], S, k + i, k + e);
+                    i = e == n - 1 ? n : V[k + e] && band(Z[k + e]) != b ? e : e + 1;
+                }
+            }
+            for (int b = 2; b >= 0; b--) { lp.setPathEffect(null); lp.setColor(Color.argb(Math.round(70 * FADE[b]), 0, 0, 0)); lp.setStrokeWidth(3.4f * THIN[b] * den); c.drawPath(halo[b], lp); } // 밝은 바닥에서도 보이게 옅은 그림자
+            for (Map.Entry<String, Path[]> en : by.entrySet()) {
+                int li = first.get(en.getKey()); lp.setPathEffect(Ds[li] ? new DashPathEffect(new float[]{18f, 14f}, 0) : null);
+                for (int b = 2; b >= 0; b--) { lp.setColor(C[li]); lp.setAlpha(Math.round(Color.alpha(C[li]) * FADE[b])); lp.setStrokeWidth(Wd[li] * THIN[b] * den); c.drawPath(en.getValue()[b], lp); }
             }
             lp.setPathEffect(null);
             String[] T = o.l.lt; int[] LC = o.l.lc;
@@ -629,6 +798,10 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 c.drawLine(cx - r, cy, cx + r, cy, cross); c.drawLine(cx, cy - r, cx, cy + r, cross);
                 c.drawCircle(cx, cy, r * 0.55f, cross);
             }
+            String t = at; float[] A = ap; float den = getResources().getDisplayMetrics().density;
+            if (step < 2 && A != null && ab) { cross.setColor(0xFFC8F169); c.drawCircle(A[0], A[1], 20 * den, cross); }
+            if (step < 2 && t != null && !t.isEmpty()) box(c, t, cx, cy + 34 * den, 16, 0xB3101814);
+            drawWind(c);
             if (step == 4) { drawLive(c); return; }
             float[] B = b, H = h;
             if (B != null && H != null) c.drawLine(B[0], B[1], H[0], H[1], line);

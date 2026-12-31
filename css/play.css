@@ -757,6 +757,8 @@ html.msheet-on .m-map .leaflet-top { top: max(env(safe-area-inset-top), var(--cu
 .gp-k { display: flex; gap: 4px; align-items: stretch; }
 .gp-k span { flex: 1; display: flex; flex-direction: column; align-items: center; background: rgba(0,0,0,.55); border-radius: 10px; padding: 3px 4px 4px; font-variant-numeric: tabular-nums; line-height: 1.15; }
 .gp-k small { font-size: 10px; opacity: .75; font-weight: 700; } .gp-k b { font-size: 14px; font-weight: 900; white-space: nowrap; }
+.gp-hit { margin-top: 3px; } .gp-hit span { background: rgba(18,74,44,.78); }
+.gp-wind { margin-top: 3px; background: rgba(0,0,0,.55); border-radius: 8px; padding: 4px 8px; font-size: 12px; text-align: center; } .gp-wind small { opacity: .7; }
 .gp-more, .gp-less { pointer-events: auto; border: 0; border-radius: 10px; background: rgba(0,0,0,.55); color: #fff; font-weight: 900; cursor: pointer; }
 .gp-more { flex: none; width: 34px; font-size: 16px; }
 .gp-less { display: block; margin: 0 0 3px auto; padding: 3px 10px; font-size: 12px; }

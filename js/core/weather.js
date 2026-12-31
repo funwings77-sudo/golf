@@ -3,7 +3,32 @@ import { airDensity } from '../physics/flight.js';
 
 const OM = 'https://api.open-meteo.com/v1';
 
+// 🌬️ 바람만 여러 예보 모델(유럽·미국·독일 + 그 지역 최적)로 받아 지금 시각에 맞춰 평균 → 한 모델이 틀려도 덜 흔들리고, 서로 다른 만큼을 ±로 알려 줌
+//  j: Open-Meteo minutely_15 (timeformat=unixtime) → { speed, from, gust, sd(m/s), dirSd(°), n } · 못 쓰면 null
+const WIND_MODELS = ['best_match', 'ecmwf_ifs025', 'gfs_seamless', 'icon_seamless'];
+export function windConsensus(j, now = Date.now()) {
+  const m = j?.minutely_15, T = m?.time; if (!T?.length) return null;
+  const t = now / 1000; let i = T.findIndex(x => x > t); if (i < 0) return null; if (i === 0) i = 1; if (!(T[i] > T[i - 1])) return null;
+  const f = Math.max(0, Math.min(1, (t - T[i - 1]) / (T[i] - T[i - 1]))), D = Math.PI / 180, V = [];
+  for (const k of WIND_MODELS) {
+    const s = m[`wind_speed_10m_${k}`], d = m[`wind_direction_10m_${k}`], g = m[`wind_gusts_10m_${k}`]; if (![s?.[i - 1], s?.[i], d?.[i - 1], d?.[i]].every(Number.isFinite)) continue;
+    const at = q => [s[q] * Math.sin(d[q] * D), s[q] * Math.cos(d[q] * D)], a = at(i - 1), b = at(i), gu = [g?.[i - 1], g?.[i]].every(Number.isFinite) ? g[i - 1] + (g[i] - g[i - 1]) * f : null;
+    V.push({ x: a[0] + (b[0] - a[0]) * f, y: a[1] + (b[1] - a[1]) * f, g: gu, sp: s[i - 1] + (s[i] - s[i - 1]) * f });
+  }
+  if (V.length < 2) return null;
+  const n = V.length, avg = k => V.reduce((s, v) => s + v[k], 0) / n, x = avg('x'), y = avg('y'), sp = avg('sp'), G = V.filter(v => v.g != null), from = (Math.atan2(x, y) / D + 360) % 360;
+  const sd = Math.sqrt(V.reduce((s, v) => s + (v.sp - sp) ** 2, 0) / (n - 1)), dirSd = Math.sqrt(V.reduce((s, v) => s + (((Math.atan2(v.x, v.y) / D - from + 540) % 360) - 180) ** 2, 0) / (n - 1));
+  return { speed: sp, from, gust: G.length ? G.reduce((s, v) => s + v.g, 0) / G.length : null, sd, dirSd, n };
+}
+async function fetchWind(lat, lon) {
+  try {
+    const v = 'wind_speed_10m,wind_direction_10m,wind_gusts_10m', r = await fetch(`${OM}/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&minutely_15=${v}&past_minutely_15=2&forecast_minutely_15=3&models=${WIND_MODELS.join(',')}&wind_speed_unit=ms&timeformat=unixtime`, { signal: AbortSignal.timeout?.(6000) });
+    return r.ok ? windConsensus(await r.json()) : null;
+  } catch { return null; } // 못 받으면 예보 하나로
+}
+
 export async function fetchWeather(lat, lon) {
+  const many = fetchWind(lat, lon);
   const url = `${OM}/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,weather_code,surface_pressure&hourly=cape,weather_code&forecast_hours=3&wind_speed_unit=ms&timezone=auto`;
   const r = await fetch(url);
   if (!r.ok) throw new Error('weather ' + r.status);
@@ -13,10 +38,11 @@ export async function fetchWeather(lat, lon) {
   const codesNext = j.hourly?.weather_code || [];
   const thunderNow = [95, 96, 99].includes(c.weather_code);
   const thunderSoon = codesNext.some(x => [95, 96, 99].includes(x));
+  const wm = await many;
   const wbgt = estimateWBGT(c.temperature_2m, c.relative_humidity_2m);
   return {
-    temp: c.temperature_2m, rh: c.relative_humidity_2m, windSpeed: c.wind_speed_10m, windFrom: c.wind_direction_10m,
-    gust: c.wind_gusts_10m, code: c.weather_code, pressure: c.surface_pressure, elevation: j.elevation,
+    temp: c.temperature_2m, rh: c.relative_humidity_2m, windSpeed: wm?.speed ?? c.wind_speed_10m, windFrom: wm?.from ?? c.wind_direction_10m,
+    gust: wm?.gust ?? c.wind_gusts_10m, windSd: wm?.sd ?? null, windDirSd: wm?.dirSd ?? null, windN: wm?.n ?? 1, code: c.weather_code, pressure: c.surface_pressure, elevation: j.elevation,
     cape: capeNext, thunderNow, thunderSoon, lightningRisk: thunderNow ? 3 : thunderSoon ? 2 : capeNext > 1500 ? 1 : 0,
     wbgt, heat: wbgtLevel(wbgt), rho: airDensity(c.temperature_2m, c.surface_pressure, c.relative_humidity_2m), ts: Date.now(),
   };

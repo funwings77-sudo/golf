@@ -22,13 +22,21 @@ export async function depthInfo(force = false) {
 export const KIND_WORD = { lidar: 'LiDAR', depth: '깊이 카메라', plane: '카메라 (바닥 인식)' };
 
 // 재기 화면 열기 → 결과 처리
-export async function measureWithDepth({ scan = true, mode = 'green' } = {}) {
+export async function measureWithDepth({ scan = true, mode = 'green', cal: tape = null } = {}) {
   const p = plugin(); if (!p) throw new Error('이 휴대폰에서는 깊이 카메라를 쓸 수 없어요');
-  const raw = await p.measure({ scan, mode });
+  const cal = depthScale(tape), raw = await p.measure({ scan, mode, ...cal });
   if (!raw || raw.cancelled || !raw.ok) return { cancelled: true };
-  return processScan(raw);
+  return processScan(raw, { scale: cal.scale });
 }
 
+// 📐 줄자로 맞추기: 같은 두 점을 줄자로 잰 값(t)과 폰이 잰 값(m, 고치기 전) → 거리 비율과 그 불확실한 정도
+//  안 맞췄으면 비율 1 · ±1% / 한 번 ±0.6% / 여러 번이면 서로 얼마나 다른지로 (폰 AR은 켤 때마다 조금씩 달라서 0.3% 아래로는 안 봄)
+export function depthScale(cal) {
+  const r = (cal || []).filter(c => c.m > 0.5 && c.t > 0.5).map(c => c.t / c.m).filter(q => q > 0.93 && q < 1.07).slice(-5), n = r.length;
+  if (!n) return { scale: 1, scaleSd: 0.01 };
+  const s = r.reduce((a, b) => a + b, 0) / n, sd = n > 1 ? Math.sqrt(r.reduce((a, b) => a + (b - s) ** 2, 0) / (n - 1)) : 0;
+  return { scale: s, scaleSd: n === 1 ? 0.006 : Math.max(0.003, sd * Math.sqrt(1 + 1 / n)) };
+}
 const med = a => { if (!a.length) return NaN; const s = Float64Array.from(a).sort(), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 
 // 월드 → 로컬 (공 원점, 홀 쪽 +y)
@@ -42,7 +50,8 @@ export function toLocalFrame(ball, hole) {
 //  1) 공~홀 둘레 띠 안의 점만 (발·퍼터·깃대처럼 튀는 점 제거: 평면에서 15cm 넘게 벗어난 점)
 //  2) 25cm 칸마다 가운데 값(median) · 2) 빈칸은 이웃 평균으로 채움 · 3) 3×3 한 번 부드럽게
 //  점이 너무 적으면 기울어진 평면 하나로 (kind: 'plane')
-export function processScan(raw, { dx = 0.25 } = {}) {
+export function processScan(raw0, { dx = 0.25, scale = 1 } = {}) {
+  const k3 = p => ({ x: p.x * scale, y: p.y * scale, z: p.z * scale }), raw = scale === 1 ? raw0 : { ...raw0, ball: k3(raw0.ball), hole: k3(raw0.hole), points: (raw0.points || []).map(v => v * scale) };
   const { ball, hole } = raw, kind = raw.kind || 'plane';
   const L = toLocalFrame(ball, hole), D = L.D;
   const W = Math.max(1.5, Math.min(4, 0.25 * D + 1)), Y0 = -1, Y1 = D + 1.5;
@@ -75,9 +84,10 @@ export function processScan(raw, { dx = 0.25 } = {}) {
   const bins = Array.from({ length: nx * ny }, () => []);
   for (const p of keep) {
     const i = Math.round((p.x - x0) / dx), j = Math.round((p.y - y0) / dx);
-    if (i >= 0 && i < nx && j >= 0 && j < ny) bins[j * nx + i].push(p.h);
+    if (i >= 0 && i < nx && j >= 0 && j < ny) bins[j * nx + i].push(res(p)); // 평면에서 벗어난 만큼만 모음 → 칸 안에서 점이 한쪽에 몰려도 기울기 때문에 높이가 틀어지지 않음
   }
-  let h = bins.map(b => (b.length >= 2 ? med(b) : NaN));
+  const plane = k => pl.a + pl.b * (x0 + (k % nx) * dx) + pl.c * (y0 + Math.floor(k / nx) * dx);
+  let h = bins.map((b, k) => (b.length >= 2 ? plane(k) + med(b) : NaN));
   // 띠 가운데(|x| ≤ 1m)에서 채워진 칸 비율 = 공이 지나갈 길을 얼마나 봤나
   let core = 0, coreN = 0, filled = 0;
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
@@ -101,9 +111,9 @@ export function processScan(raw, { dx = 0.25 } = {}) {
     // 3×3 부드럽게 한 번 (잔디·센서 잡음)
     const sm = h.slice();
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-      let s = 0, c = 0;
-      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const a = i + di, b = j + dj; if (a >= 0 && a < nx && b >= 0 && b < ny) { s += h[b * nx + a]; c++; } }
-      sm[j * nx + i] = s / c;
+      let s = 0, c = 0; // 평면을 뺀 값끼리 평균 (가장자리에서도 기울기가 안 눌림)
+      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const a = i + di, b = j + dj, q = (di ? 1 : 2) * (dj ? 1 : 2); if (a >= 0 && a < nx && b >= 0 && b < ny) { s += q * (h[b * nx + a] - plane(b * nx + a)); c += q; } }
+      sm[j * nx + i] = plane(j * nx + i) + s / c;
     }
     h = sm;
   }
@@ -112,7 +122,9 @@ export function processScan(raw, { dx = 0.25 } = {}) {
   const conf = Math.max(0.3, Math.min(0.92, base * (planeOnly ? 0.85 : 0.6 + 0.4 * coverage) - Math.max(0, noise - 0.01) * 4));
   const r4 = v => Math.round(v * 10000) / 10000;
   return {
-    kind, D: Math.round(D * 100) / 100, dh: Math.round(L.dh * 1000) / 1000, conf: Math.round(conf * 100) / 100,
+    brg: Number.isFinite(raw.brg) ? raw.brg : null, err: raw.err > 0 ? raw.err : null, // 공→홀 진북 방위(°) · 거리 예상 오차(m)
+    rawD: Math.round(D / scale * 1000) / 1000, // 줄자로 맞추기 전 값
+    kind, D: Math.round(D * 1000) / 1000, dh: Math.round(L.dh * 1000) / 1000, conf: Math.round(conf * 100) / 100,
     coverage: Math.round(coverage * 100) / 100, noise: Math.round(noise * 1000) / 1000, nPts: keep.length - 12, planeOnly,
     slope: { along: pl.c, cross: pl.b }, // 평균 기울기 (홀 쪽 +: 오르막, 오른쪽 +: 오른쪽이 높음)
     grid: { x0, y0, dx, nx, ny, h: h.map(r4) },
@@ -191,13 +203,13 @@ export function processSurvey(raw, hole, { dx = 0.25, date = new Date() } = {}) 
 //  measure({ live:true }) → 잰 결과는 'scan' 이벤트로 → onScan(처리 결과)이 돌려준 선을 overlay로 보냄
 //  선은 실제 측정한 표면 높이 위에 놓이고, 화면에서는 깊이 영상과 비교해 사물(발·깃대·가방) 뒤면 숨김
 let liveHandle = null;
-export async function liveDepth({ mode = 'green', onScan }) {
+export async function liveDepth({ mode = 'green', onScan, wind = null }) {
   const p = plugin(); if (!p) throw new Error('이 휴대폰에서는 깊이 카메라를 쓸 수 없어요');
   await liveHandle?.remove?.();
   liveHandle = await p.addListener('scan', async raw => {
-    try { const r = processScan(raw); const ov = await onScan(r, raw); if (ov) await p.overlay(ov); } catch (e) { console.warn('live', e); }
+    try { const r = processScan(raw, { scale: wind?.scale || 1 }); const ov = await onScan(r, raw); if (ov) await p.overlay(ov); } catch (e) { console.warn('live', e); }
   });
-  try { return await p.measure({ scan: true, live: true, mode }); }
+  try { return await p.measure({ scan: true, live: true, mode, ...(wind || {}) }); }
   finally { await liveHandle?.remove?.(); liveHandle = null; }
 }
 export async function sendOverlay(ov) { try { await plugin()?.overlay(ov); } catch {} }
@@ -214,12 +226,13 @@ export function greenOverlay(scan, result = null, { info = '' } = {}) {
   const topo = contours(surf, fr, box, { rMax: y1 + back + W, halfW: W }), sp = Math.max(0.01, topo.hi - topo.lo);
   for (const L of topo.lines) { const t = (L.level - topo.lo) / sp, q = t < 0.5 ? t * 2 : t * 2 - 1, c = t < 0.5 ? [88 + 167 * q, 180 + 75 * q, 255] : [255, 255 - 96 * q, 255 - 188 * q]; for (const pts of joinSegs(L.segs)) if (pts.length > 2) lines.push({ p: flat(pts), c: [...c.map(Math.round), 0.95], w: L.major ? 2.8 : 1.7 }); }
   for (const r of ridgeLines(surf, fr, box, { rMax: y1 + back, half: W, h0: 0 })) {
-    const on = r.kind === 'ridge', m = r.pts[r.pts.length >> 1]; lines.push({ p: flat(r.pts), c: on ? [255, 224, 102, 1] : [47, 107, 255, 1], w: 3.4 });
+    const on = r.kind === 'ridge', m = r.pts[r.pts.length >> 1]; lines.push({ p: flat(r.pts), c: on ? [255, 224, 102, 0.25] : [47, 107, 255, 0.25], w: 10 }, { p: flat(r.pts), c: on ? [255, 224, 102, 1] : [47, 107, 255, 1], w: 2.2 }); // 부드러운 띠 + 가는 심
     labels.push({ p: [m.x, m.y - back, surf.height(m.x, m.y - back) + 0.04], t: on ? '능선' : '골', c: on ? [138, 106, 0, 0.9] : [31, 95, 159, 0.9] });
   }
-  // 격자: 1m마다 옅게 (거리 가늠용)
-  for (let x = -Math.floor(W); x <= W + 1e-6; x += 1) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, 0.35], w: 1 }); }
-  for (let y = Math.ceil(y0); y <= y1 + 1e-6; y += 1) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), c: [255, 255, 255, 0.35], w: 1 }); }
+  // 지형선: 0.5m마다 표면을 덮음 (평평한 그린에도 늘 깔림) · 1m는 진하게
+  const mesh = v => (Math.abs(v - Math.round(v)) < 0.01 ? { c: [237, 255, 220, 0.8], w: 1.6 } : { c: [237, 255, 220, 0.5], w: 1.1 });
+  for (let x = -Math.floor(W * 2) / 2; x <= W + 1e-6; x += 0.5) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(x) }); }
+  for (let y = Math.ceil(y0 * 2) / 2; y <= y1 + 1e-6; y += 0.5) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(y) }); }
   // 경사 화살표: 1m마다 내리막 쪽으로, 길이 ∝ 경사 (2% = 25cm)
   for (let x = -Math.floor(W); x <= Math.floor(W); x += 1) for (let y = Math.ceil(y0); y <= y1; y += 1) {
     const gx = (H(x + 0.25, y) - H(x - 0.25, y)) / 0.5, gy = (H(x, y + 0.25) - H(x, y - 0.25)) / 0.5, m = Math.hypot(gx, gy);
@@ -233,10 +246,25 @@ export function greenOverlay(scan, result = null, { info = '' } = {}) {
   for (const r of [1, 2]) lines.push({ p: seg(circ(0, scan.D, r)), c: [255, 226, 122, 0.6], w: 1.4, dash: true });
   lines.push({ p: seg(circ(0, scan.D, 0.054, 24)), c: [255, 255, 255, 1], w: 3 });
   lines.push({ p: seg(circ(0, 0, 0.03, 16)), c: [255, 255, 255, 1], w: 2.5 });
-  // 퍼팅 길 · 조준점
-  if (result?.path?.length) {
-    lines.push({ p: result.path.flatMap(q => [q.x, q.y, H(q.x, q.y) + up * 2]), c: [77, 255, 115, 1], w: 4 });
-    if (result.aimPoint) { lines.push({ p: seg(circ(result.aimPoint.x, result.aimPoint.y, 0.06, 20)), c: [255, 226, 122, 1], w: 2.5 }); labels.push({ p: [result.aimPoint.x, result.aimPoint.y, H(result.aimPoint.x, result.aimPoint.y) + 0.08], t: `🎯 여기를 보고 (${Math.abs(result.aimCups ?? 0).toFixed(1)}컵)`, c: [160, 120, 0, 0.92] }); }
+  // 🎯 치는 가이드: 출발 방향 화살표 · 공→조준점 점선 · 공이 구를 길 · 구간 속도
+  const path = (result?.path || []).map(q => (Array.isArray(q) ? { x: q[0], y: q[1] } : q)), vs = result?.vs;
+  if (path.length > 1) {
+    lines.push({ p: path.flatMap(q => [q.x, q.y, H(q.x, q.y) + up * 2]), c: [77, 255, 115, 0.22], w: 11 }, { p: path.flatMap(q => [q.x, q.y, H(q.x, q.y) + up * 2]), c: [77, 255, 115, 1], w: 4 });
+    const a = result.aimPoint;
+    if (a) {
+      const L = Math.hypot(a.x, a.y) || 1, ux = a.x / L, uy = a.y / L, n = Math.max(2, Math.round(L / 0.1)), e = Math.min(0.7, L * 0.4), at = (s, o = 0) => [ux * s - uy * o, uy * s + ux * o];
+      lines.push({ p: seg(Array.from({ length: n + 1 }, (_, i) => at(L * i / n))), c: [255, 226, 122, 0.95], w: 1.8, dash: true });
+      lines.push({ p: seg([at(0.05), at(e / 2), at(e)]), c: [255, 255, 255, 1], w: 3.2 }, { p: seg([at(e - 0.08, 0.05), at(e), at(e - 0.08, -0.05)]), c: [255, 255, 255, 1], w: 3.2 });
+      lines.push({ p: seg(circ(a.x, a.y, 0.06, 20)), c: [255, 226, 122, 1], w: 2.5 }); labels.push({ p: [a.x, a.y, H(a.x, a.y) + 0.08], t: `🎯 여기로 (${Math.abs(result.aimOffset * 100 || 0).toFixed(0)}cm · ${Math.abs(result.aimCups ?? 0).toFixed(1)}컵)`, c: [160, 120, 0, 0.92] });
+    }
+    if (vs?.length === path.length) {
+      const total = path.reduce((s, q, i) => (i ? s + Math.hypot(q.x - path[i - 1].x, q.y - path[i - 1].y) : 0), 0); let s = 0, nx = 0;
+      for (let i = 1; i < path.length; i++) { // 1/3 · 2/3 지점의 공 속도
+        s += Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y); if (nx > 1 || s < total * (nx + 1) / 3) continue; nx++;
+        const q = path[i]; lines.push({ p: seg(circ(q.x, q.y, 0.03, 12)), c: [255, 255, 255, 1], w: 2 }); labels.push({ p: [q.x, q.y, H(q.x, q.y) + 0.03], t: `${vs[i].toFixed(2)}m/s`, c: [20, 80, 45, 0.85] });
+      }
+      labels.push({ p: [0, 0, H(0, 0) + 0.05], t: `출발 ${result.v0.toFixed(2)}m/s · ${Math.abs(result.theta) < 0.0009 ? '정면' : `${result.theta > 0 ? '왼쪽' : '오른쪽'} ${Math.abs(result.theta * 180 / Math.PI).toFixed(1)}°`}`, c: [20, 80, 45, 0.95] });
+    }
   }
   labels.push({ p: [0, scan.D, H(0, scan.D) + 0.12], t: `⛳ ${scan.D.toFixed(2)}m · ${scan.dh >= 0 ? '⬆' : '⬇'}${Math.abs(scan.dh * 100).toFixed(1)}cm`, c: [31, 95, 63, 0.95] });
   return { info, lines, labels };

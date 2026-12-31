@@ -131,7 +131,7 @@ export function windSlope(speed10m, windFrom, lineBrg) {
   const v = 0.35 * speed10m, acc = 0.5 * 1.2 * 0.47 * Math.PI * 0.02134 ** 2 * v * v / 0.04593, pct = acc / G * 100;
   const th = ((windFrom + 180 - lineBrg) * Math.PI) / 180, px = Math.sin(th), py = Math.cos(th); // 바람이 미는 쪽 (그린 좌표)
   // 공은 낮은 쪽으로 구르므로 미는 쪽이 '내리막'이 되게: 높이 기울기 = -(가속/g)·방향
-  return { a: -(acc / G) * px, b: -(acc / G) * py, pct, along: py * pct, cross: px * pct, ground: v };
+  return { a: -(acc / G) * px, b: -(acc / G) * py, pct, along: py * pct, cross: px * pct, ground: v, vec: { x: px * v, y: py * v } };
 }
 // 🟢 직접 재기 + 눈으로 본 그린 모양(2단 · 말안장 · 마운드): 모양은 골퍼가 고르고, 크기는 잰 기울기로 맞춤
 //  좌표: x 오른쪽 · y 홀 쪽(공 = 0) · at = 공에서 모양까지(m) · side = 마운드 좌우(m, +오른쪽)
@@ -189,14 +189,17 @@ export function solveLinear(A, B) {
 export function simulate(surface, mu, start, v0, dir, opts = {}) {
   const { hole = null, capture = true, dt = 0.004, maxT = 25, record = true, bounds = null } = opts;
   let x = start.x, y = start.y, vx = v0 * Math.cos(dir), vy = v0 * Math.sin(dir);
-  const path = record ? [[x, y]] : null;
+  const path = record ? [[x, y]] : null, vs = record ? [v0] : null; // vs: 길의 점마다 공 속도(m/s)
   const fr = mu * G, k = (5 / 7) * G;
+  // 🌬️ 바람: 구르는 공이 느끼는 바람 = 바람 − 공 속도 (맞바람은 정지한 공보다 훨씬 크게 작용) · 바람 없을 때의 공기 저항은 그린 빠르기에 이미 들어 있어 그만큼 뺌
+  const wd = surface.wind, kw = wd ? (5 / 7) * 0.5 * (wd.rho || 1.2) * 0.47 * Math.PI * 0.02134 ** 2 / 0.04593 : 0, wm = opts.windMul ?? 1;
   let t = 0, holed = false, closest = { d: Infinity, signed: 0, v: 0, x, y, t: 0 };
   let lvx = vx, lvy = vy, step = 0;
   while (t < maxT) {
     const [gx, gy] = surface.grad(x, y);
-    const sx = -k * gx, sy = -k * gy; // 경사 가속
+    let sx = -k * gx, sy = -k * gy; // 경사 가속
     let sp = Math.hypot(vx, vy);
+    if (wd) { const rx = wd.x * wm - vx, ry = wd.y * wm - vy, rm = Math.hypot(rx, ry); sx += kw * (rm * rx + sp * vx); sy += kw * (rm * ry + sp * vy); }
     if (sp < 1e-3) {
       if (Math.hypot(sx, sy) <= fr * 1.05) { vx = vy = 0; break; } // 정지 마찰이 이김
       vx = sx * dt; vy = sy * dt; sp = Math.hypot(vx, vy);
@@ -220,17 +223,17 @@ export function simulate(surface, mu, start, v0, dir, opts = {}) {
       if (capture && d < HOLE_R) {
         const vc = CAPTURE_V * Math.sqrt(Math.max(0, 1 - (d / HOLE_R) ** 2));
         if (v <= vc || (v < 0.25 && d < HOLE_R * 0.95)) {
-          x = hole.x; y = hole.y; holed = true; if (record) path.push([x, y]); break;
+          x = hole.x; y = hole.y; holed = true; if (record) { path.push([x, y]); vs.push(v); } break;
         }
       }
     }
     if (Math.abs(nvx) + Math.abs(nvy) > 1e-6) { lvx = nvx; lvy = nvy; }
     x = nx; y = ny; vx = nvx; vy = nvy; t += dt; step++;
-    if (record && step % 5 === 0) path.push([x, y]);
+    if (record && step % 5 === 0) { path.push([x, y]); vs.push(Math.hypot(vx, vy)); }
     if (bounds && (x < bounds.x0 - 3 || x > bounds.x1 + 3 || y < bounds.y0 - 3 || y > bounds.y1 + 3)) break;
   }
-  if (record && !holed) path.push([x, y]);
-  return { path, holed, stop: { x, y }, closest, time: t };
+  if (record && !holed) { path.push([x, y]); vs.push(0); }
+  return { path, vs, holed, stop: { x, y }, closest, time: t };
 }
 
 // 조준각 θ(라디안, +는 왼쪽)와 초기속도로 홀 정중앙을 지나며 홀 통과 속도가 목표값이 되도록 역산
@@ -278,8 +281,8 @@ export function solvePutt(surface, mu, ball, hole, { pastDist = 0.43, bounds = n
   const v0 = (vlo + vhi) / 2;
   theta = solveTheta(v0, theta, 0.08, 0.02).th;
   const final = simulate(surface, mu, ball, v0, base + theta, { hole, capture: true, dt, bounds });
-  const residual = missFor(theta, v0).d;
-  return { theta, v0, base, distance: D, pastDist, path: final.path, holed: final.holed, residual, solved: residual < HOLE_R * 0.6 };
+  const at = missFor(theta, v0), residual = at.d;
+  return { theta, v0, base, vs: final.vs, time: at.t, vHole: at.v, distance: D, pastDist, path: final.path, holed: final.holed, residual, solved: residual < HOLE_R * 0.6 };
 }
 
 export function monteCarlo(surface, mu, ball, hole, base, theta, v0, { sigmaAimDeg = 1.0, sigmaSpeed = 0.06, n = 160, seed = 7, bounds = null } = {}) {
@@ -288,7 +291,8 @@ export function monteCarlo(surface, mu, ball, hole, base, theta, v0, { sigmaAimD
   const stops = [];
   for (let i = 0; i < n; i++) {
     const th = theta + R.gauss() * sA, v = v0 * (1 + R.gauss() * sigmaSpeed);
-    const r = simulate(surface, mu, ball, v, base + th, { hole, capture: true, record: false, dt: 0.005, bounds });
+    const windMul = surface.wind?.sd ? Math.max(0, 1 + R.gauss() * surface.wind.sd) : 1; // 바람이 셌다 약했다 하는 만큼
+    const r = simulate(surface, mu, ball, v, base + th, { hole, capture: true, record: false, dt: 0.005, bounds, windMul });
     if (r.holed) { made++; continue; }
     const leave = Math.hypot(r.stop.x - hole.x, r.stop.y - hole.y);
     leaveSum += leave; if (leave < 1) under1++; if (leave > 2) over2++;
@@ -375,6 +379,7 @@ export function buildSurface(spec) {
   else if (spec.kind === 'quad') s = quadSurface(spec.coeffs);
   else s = planeSurface(spec.gx || 0, spec.gy || 0);
   if (spec.correction) s = withCorrection(s, spec.correction.a, spec.correction.b);
+  if (spec.wind) s = { ...s, wind: spec.wind }; // { x, y: 공 높이 바람이 밀어 가는 쪽 m/s · rho · sd: 들쭉날쭉한 비율 }
   if (spec.bounds) s.bounds = spec.bounds;
   return s;
 }

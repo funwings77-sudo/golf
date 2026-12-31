@@ -32,7 +32,7 @@ export function holeWind(live, holeN, now = Date.now()) {
 // 예보 날씨에 홀 바람을 덮어씀 (기온·공기 밀도는 예보 그대로)
 export function withHoleWind(weather, live, holeN, now = Date.now()) {
   const w = holeWind(live, holeN, now);
-  return w ? { ...(weather || {}), ...w } : weather;
+  return w ? { ...(weather || {}), ...(weather?.windN ? { windSd: null, windDirSd: null, windN: 1 } : {}), ...w } : weather;
 }
 
 // 친 공과 카메라 낙구 맞추기: 같은 홀 · 친 뒤 3~90초 · 예상 구역 근처(반경 2.5×r80 + 25m) 중 가장 가까운 것

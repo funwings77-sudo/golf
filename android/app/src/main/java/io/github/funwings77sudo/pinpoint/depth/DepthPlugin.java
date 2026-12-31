@@ -40,6 +40,13 @@ public class DepthPlugin extends Plugin {
         call.resolve();
     }
 
+    // 🧭 편각(자북 − 진북, °): 안드로이드에 들어 있는 지구 자기장 모델
+    @PluginMethod
+    public void declination(PluginCall call) {
+        Double lat = call.getDouble("lat"), lon = call.getDouble("lon"); if (lat == null || lon == null) { call.reject("lat, lon"); return; }
+        JSObject o = new JSObject(); o.put("deg", new android.hardware.GeomagneticField(lat.floatValue(), lon.floatValue(), 50f, System.currentTimeMillis()).getDeclination()); call.resolve(o);
+    }
+
     @PluginMethod
     public void available(PluginCall call) {
         JSObject o = new JSObject();
@@ -80,6 +87,8 @@ public class DepthPlugin extends Plugin {
         i.putExtra("scan", call.getBoolean("scan", true));
         i.putExtra("survey", call.getBoolean("survey", false)); // 🛰️ 그린 전체 측량
         i.putExtra("live", call.getBoolean("live", false));     // 🔴 실시간 AR 선
+        for (String k : new String[]{"windSpeed", "windFrom", "windGust", "decl", "scale", "scaleSd"}) { Double v = call.getDouble(k); if (v != null) i.putExtra(k, v.doubleValue()); } // 🌬️ 바람(m/s · 진북 °) · 편각
+        String wn = call.getString("windNote"); if (wn != null) i.putExtra("windNote", wn);
         String mode = call.getString("mode"); if (mode != null) i.putExtra("mode", mode); // green | lie
         startActivityForResult(call, i, "onMeasureResult");
     }
