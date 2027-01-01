@@ -4,6 +4,21 @@
  "repo": "funwings77-sudo/golf",
  "releases": [
   {
+   "version": "1.0.80",
+   "code": 81,
+   "date": "2027-01-01T00:20:51.648Z",
+   "bytes": 6269516,
+   "sha256": "b06507b988b26e6201f42c62747052933964944b7df6db9bfce3db4278837175",
+   "url": "https://github.com/funwings77-sudo/golf/releases/download/v1.0.80/pinpoint-caddie-1.0.80.apk",
+   "page": "https://github.com/funwings77-sudo/golf/releases/tag/v1.0.80",
+   "notes": [
+    "AR이 주변을 더 잘 알아보도록 카메라 초점 방식을 바꿨어요",
+    "AR이 멈추면 스스로 다시 시작해요",
+    "선이 나오기 전까지 폰을 어떻게 움직일지 화면 가운데에 크게 알려 줘요",
+    "너무 빠르거나 가깝거나 어두우면 바로 알려 줘요"
+   ]
+  },
+  {
    "version": "1.0.79",
    "code": 80,
    "date": "2027-01-01T00:12:41.400Z",
@@ -1045,6 +1060,6 @@
    ]
   }
  ],
- "latest": "1.0.79",
- "updatedAt": "2027-01-01T00:12:52.535Z"
+ "latest": "1.0.80",
+ "updatedAt": "2027-01-01T00:20:55.824Z"
 }
