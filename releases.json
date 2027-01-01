@@ -4,6 +4,22 @@
  "repo": "funwings77-sudo/golf",
  "releases": [
   {
+   "version": "1.0.79",
+   "code": 80,
+   "date": "2027-01-01T00:12:41.400Z",
+   "bytes": 6267458,
+   "sha256": "e655993323aa8205c1b49bf6ba4944d0170f6e77540f7ef2e42144ea3d6d7620",
+   "url": "https://github.com/funwings77-sudo/golf/releases/download/v1.0.79/pinpoint-caddie-1.0.79.apk",
+   "page": "https://github.com/funwings77-sudo/golf/releases/tag/v1.0.79",
+   "notes": [
+    "등고선이 사물과 그린의 굴곡을 따라 감겨요 (사물 옆면까지)",
+    "지형도처럼 높이 숫자가 줄지어 나오고 높을수록 색이 진해져요",
+    "굴곡을 재기 전에 사물 위로 지나가던 직선 격자를 없앴어요",
+    "거리가 엉뚱하게 크게 나오는 점은 쓰지 않아요",
+    "선이 안 나올 때 이유와 깊이 상태를 화면에 알려 줘요"
+   ]
+  },
+  {
    "version": "1.0.78",
    "code": 79,
    "date": "2026-12-31T23:58:39.598Z",
@@ -1029,6 +1045,6 @@
    ]
   }
  ],
- "latest": "1.0.78",
- "updatedAt": "2026-12-31T23:58:53.597Z"
+ "latest": "1.0.79",
+ "updatedAt": "2027-01-01T00:12:52.535Z"
 }
