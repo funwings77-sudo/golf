@@ -2,6 +2,7 @@
 //  ① 골프장 고르기 → ② 코스 고르기 → ③ 홀 화면: 그린까지 거리 · 추천 클럽 · 힘(%) · 방향(각도) · 추천 길
 //  → ④ "쳤어요!" → 내 공 위치(거리·방향) 안내 → "찾았어요"
 //  보기: 2D 지도 · 3D 지형 · 4D(3D + 공 비행·홀 플라이오버 시간 재생) · AR 카메라
+import { declination, loadDeclination } from '../core/wind.js';
 import { S, save, activeCourse, activeHole, allowed, currentMode, MODES } from '../core/state.js';
 import { newRound, totals } from '../core/score.js';
 import { demoCourse } from '../core/course.js';
@@ -713,7 +714,7 @@ function arrowOnly() {
 function actions() {
   const box = $('#act'); if (!box) return;
   const shot = shotOf(), h = activeHole(), isBall = P.ballPos && P.ballHole === h.n;
-  if (!S.settings.detail) { // 쉬운 화면: 위 = 지금 할 일 큰 버튼 + 보조 버튼 · 아래 메뉴 7칸 (가운데 = ⛳ 골프 치기)
+  if (!S.settings.detail) { // 쉬운 화면: 위 = 지금 할 일 큰 버튼 + 보조 버튼 · 아래 메뉴 4칸 (큰 버튼 = ⛳ 골프 치기)
     const pin = h.pin || h.green, putt = pin && onGreen();
     const hint = (() => { try { return !localStorage.getItem('pinpoint.hint.main'); } catch { return false; } })();
     // 지금 할 일: 쳤어요 → 공 찾았어요 → (그린 위) 홀에 넣었어요
@@ -732,9 +733,7 @@ function actions() {
     $('#mPlay').onclick = goPlay;
     $('#mGreen').onclick = () => { if (allowed('puttLine')) App_.greenAR = true; App_.go(allowed('puttLine') ? 'green?ar' : 'green'); };
     $('#mLost').onclick = toLost;
-    $('#mShots').onclick = () => App_.go('shots');
-    $('#mYard').onclick = yardBook;
-    $('#mMenu').onclick = () => $('#drawer').classList.add('open'); // ☰ 전체 메뉴
+    $('#mMenu').onclick = () => App_.openDrawer(); // ☰ 전체 메뉴
     return;
   }
   if (shot) {
@@ -899,8 +898,9 @@ async function pointShot() {
   startOrientation();
   if (Sensors.heading == null) { toast('나침반을 쓸 수 없어요 · 지도에서 공이 떨어진 곳을 눌러 주세요', 3500); return markBall(); }
   toast('🧭 공이 사라진 쪽으로 휴대폰 위쪽을 2초 가리켜 주세요', 2200);
-  const hs = []; const un = onOrientation(o => o.heading != null && hs.push(o.heading));
-  await new Promise(r => setTimeout(r, 2000)); un();
+  const hs = []; const un = onOrientation(o => { const d = o.point ?? o.heading; if (d != null) hs.push(d + declination()); }); // 나침반(자북) → 지도의 북쪽
+  if (Sensors.pos) await loadDeclination(Sensors.pos.lat, Sensors.pos.lon);
+  hs.length = 0; await new Promise(r => setTimeout(r, 2000)); un();
   if (!hs.length) return toast('방향을 읽지 못했어요. 다시 해 주세요');
   const ref = hs[0], brg = (ref + hs.reduce((a, x) => a + normAngle(x - ref), 0) / hs.length + 360) % 360;
   const d = shot.pred ? distance(shot.start, shot.pred) : (S.bag.find(c => c.id === shot.club)?.carry || 150); // 그린 모르는 홀: 클럽 비거리
@@ -935,9 +935,9 @@ function moreSheet() {
     ['bag', '@bag', '내 클럽 비거리', '실제로 친 거리로 저절로 맞춰져요', () => App_.go('bag')],
   ];
   // 자주 쓰는 4개는 큰 타일, 나머지는 접어 두기 (처음 보는 사람이 고를 것을 줄임)
-  const FAV = [allowed('puttLine') ? 'greenar' : 'green', 'lost', 'shots', 'yd'], fav = FAV.map(k => T.find(t => t[0] === k)).filter(Boolean);
+  const FAV = ['ai', 'yd', 'prec', 'rule'], fav = FAV.map(k => T.find(t => t[0] === k)).filter(Boolean);
   const rest = T.filter(t => !FAV.includes(t[0]));
-  sheet({ title: '더보기', body: `<div class="tl-fav">${fav.map(([k, i, n]) => `<button data-mt="${k}"><i>${ic(i)}</i><b>${n}</b></button>`).join('')}</div>
+  sheet({ title: '라운드 도구', body: `<div class="tl-fav">${fav.map(([k, i, n]) => `<button data-mt="${k}"><i>${ic(i)}</i><b>${n}</b></button>`).join('')}</div>
     <div class="tl-h">화면 바꾸기</div>
     <div class="tl-views">${V.map(([k, i, n]) => `<button data-mv="${k}" class="${P.view === k ? 'on' : ''}"><i>${ic(i)}</i>${n}</button>`).join('')}</div>
     <details class="tl-more"><summary>🔧 다른 도구 ${rest.length}개</summary><div class="tl-list">${rest.map(([k, i, n, d]) => `<button data-mt="${k}"><i>${ic(i)}</i><span><b>${n}</b><small>${d}</small></span><em>›</em></button>`).join('')}</div></details>
@@ -1075,7 +1075,8 @@ function cancelShot() {
 function toLost() {
   const shot = shotOf();
   if (shot) App_.pendingShot = { lat: shot.start.lat, lon: shot.start.lon, club: shot.club, clubName: shot.clubName, hole: shot.hole, ts: Date.now(), fromPlay: true,
-    bearing: shot.pointed ?? shot.aimBearing ?? (shot.pred ? bearing(shot.start, shot.pred) : null), pointed: shot.pointed != null };
+    bearing: shot.pointed ?? shot.aimBearing ?? (shot.pred ? bearing(shot.start, shot.pred) : null), pointed: shot.pointed != null, startAcc: shot.startAcc, carry: shot.carry || null,
+    prior: shot.pred && (shot.track || shot.seen || shot.cam) ? { lat: shot.pred.lat, lon: shot.pred.lon, sd: Math.max(1.5, (shot.r80 || 10) / 1.5) } : null }; // 카메라로 본 공이면 그 자리를 그대로 이어 씀
   App_.go('lost');
 }
 

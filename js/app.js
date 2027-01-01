@@ -388,23 +388,24 @@ function safetyNets() {
   if (S.round) keepAwake(true);
 }
 
-// 📱 아래 메뉴 (모든 화면 공통 · 쉬운 화면): 골프 치기 화면과 같은 7칸
+// 📱 아래 메뉴 (모든 화면 공통 · 쉬운 화면): 골프 치기 화면과 같은 4칸
 //  공 찾기·거리표·도구는 지금 홀·친 샷이 필요해서 골프 치기 화면에서 열어 줌 (App.pendingCmd)
+function openDrawer() { $('#dTools').hidden = !S.round; const d = $('#drawer details'); if (d) d.open = false; $('#drawer').classList.add('open'); }
+App.openDrawer = openDrawer;
 function bottomMenu(name) {
   const nav = $('#bdNav'); if (!nav) return;
   nav.innerHTML = bottomMenuHTML({ on: name });
   const playCmd = c => { if (currentName === 'play' && current?.cmd) current.cmd(c); else { App.pendingCmd = c; App.go('play'); } };
-  $('#mMenu', nav).onclick = () => $('#drawer').classList.add('open');
+  $('#mMenu', nav).onclick = openDrawer;
   $('#mGreen', nav).onclick = () => { if (!allowed('puttLine')) return App.go('green'); if (currentName === 'green' && current?.openAR) return current.openAR(); App.greenAR = true; App.go('green?ar'); }; // 그린 = 바로 AR 그린 리딩
   $('#mLost', nav).onclick = () => playCmd('lost');
   $('#mPlay', nav).onclick = () => App.go('play');
-  $('#mShots', nav).onclick = () => App.go('shots');
-  $('#mYard', nav).onclick = () => playCmd('yard');
-  $('#more', nav).onclick = () => playCmd('tools');
+  const cmd = c => () => { $('#drawer').classList.remove('open'); playCmd(c); };
+  $('#dTools').onclick = cmd('tools'); $('#dYard').onclick = cmd('yard');
 }
 
 // 🎨 전체 메뉴(☰)·탭 막대: 이모지 대신 앱 아이콘 세트 (js/icons.js)
-const DRAWER_IC = { '#/play': 'play', '#/home': 'home', '#/lie': 'lie', '#/courses': 'map', '#/shots': 'shots', '#/bag': 'bag', '#/rules': 'book', '#/safety': 'bolt', '#/history': 'bars', '#/calib': 'sliders', '#/settings': 'gear', '#/about': 'info', verBtn: 'refresh' };
+const DRAWER_IC = { '#/play': 'play', '#/home': 'home', '#/lie': 'lie', '#/courses': 'map', '#/shots': 'shots', '#/bag': 'bag', '#/rules': 'book', '#/safety': 'bolt', '#/history': 'bars', '#/calib': 'sliders', '#/settings': 'gear', '#/about': 'info', verBtn: 'refresh', dTools: 'card', dYard: 'yard' };
 const TAB_IC = { play: 'play', distance: 'green', tee: 'tee', lost: 'lost', green: 'green', score: 'card' };
 // 화면 제목(h2) 앞 이모지 → 아이콘 (화면이 다시 그려져도 바로 바꿈)
 const TITLE_IC = { shots: 'shots', score: 'card', green: 'green', lost: 'lost', tee: 'tee', distance: 'wind', lie: 'lie', bag: 'bag', rules: 'book', safety: 'bolt', history: 'bars', calib: 'sliders', settings: 'gear', about: 'brand', courses: 'map' };
@@ -441,8 +442,8 @@ function init() {
   onPos(autoHole);
   subscribe(keys => { if (keys.includes('settings')) { applySettings(); setupSwing(); refreshHeader(); } if (keys.includes('round') || keys.includes('settings')) setupGrip(); });
   setTimeout(setupGrip, 2000); setupWatch(); setupAudio();
-  $('#menuBtn').onclick = () => $('#drawer').classList.add('open');
-  $('#tabMore')?.addEventListener('click', e => { e.preventDefault(); $('#drawer').classList.add('open'); });
+  $('#menuBtn').onclick = openDrawer;
+  $('#tabMore')?.addEventListener('click', e => { e.preventDefault(); openDrawer(); });
   $('#drawer .bg').onclick = () => $('#drawer').classList.remove('open');
   $('#modeChip').onclick = modeSheet;
   $('#holePrev').onclick = () => App.stepHole(-1);

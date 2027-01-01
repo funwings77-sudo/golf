@@ -377,10 +377,10 @@ export async function startAR(box, getScene, { onLock = null, onPin = null, onMa
     el.innerHTML = `⚪ 내 공까지 <b>${f1(d)}m</b> · ${clk}시 방향<br><small>앞 ${f1(fwd)}m · ${side >= 0 ? '오른쪽' : '왼쪽'} ${f1(Math.abs(side))}m · ±${f1(sc.ballErr || 5)}m · ${(sc.ball.lat).toFixed(6)}°, ${(sc.ball.lon).toFixed(6)}° · ${SRC[sc.ballSrc] || '🧮 예측'}</small>`;
     // 📷 가까이(45m 안): 땅 위 흰 공 찾기 → 위치 합치기
     if (d > 45 || !video.videoWidth) { nearDet = null; return; }
-    nearDet ||= new BallDetector({ width: 320 });
-    if (nearN++ % 3) { if (nearSeen) { ctx.strokeStyle = '#5ee6a8'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(nearSeen.x, nearSeen.y, 18, 0, 7); ctx.stroke(); } return; }
-    const tr = nearDet.detect(video)[0];
-    nearSeen = null; if (!tr) return;
+    nearDet ||= new BallDetector();
+    if (nearN++ % 8) { if (nearSeen) { ctx.strokeStyle = '#5ee6a8'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(nearSeen.x, nearSeen.y, 18, 0, 7); ctx.stroke(); } return; }
+    const tr = nearDet.detect(video, { R, f: focalPx(S.settings.cameraVFov || 63, video.videoHeight), eye, screenAngle: opt.screenAngle })[0];
+    nearSeen = null; if (!tr?.sure) return;
     const sx = t.ox + tr.x * t.s, sy = t.oy + tr.y * t.s, v = unproject(R, sx, sy, opt);
     const gh = (terr && terrainHit(v, sc, eye)) || groundHit(v, { eye });
     if (!isFinite(gh.h) || gh.h > 60) return;

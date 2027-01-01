@@ -1,6 +1,9 @@
 // 카메라 + 단안 지면 투영 (AR-lite) + 근접 공 탐지(컴퓨터 비전)
 //  지면 투영: 카메라 높이 h, 광축의 하향각(피치) p, 세로 화각 → 화면 좌표 ↔ 지면 좌표
 import { Sensors } from './sensors.js';
+import { BallFinder, BALL_R } from './ballfind.js';
+import { unproject, groundHit } from './arproj.js';
+import { fuse } from './fusion.js';
 
 export async function openCamera(video) {
   const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
@@ -84,82 +87,51 @@ export class GroundProjector {
 }
 
 // ---------- 근접 공 탐지 ----------
-// 흰 공 = 밝고 채도가 낮은 작은 원형 덩어리 + 주변보다 확연히 밝음. 여러 프레임 연속 검출만 확정
+// 한 장에서 찾기(core/ballfind.js) → 여러 장에서 같은 방향에 계속 보이는 것만 확정
+//  view: { R 기기→지구 회전, f 초점거리(px · 세로 vh 기준), eye 폰 높이(m), screenAngle } → 손이 움직여도 '실제 방향'으로 이어서 봄
+//  거리: 내려다본 각도로 잰 값 + 공이 보이는 크기로 잰 값을 정확도만큼 합침
 export class BallDetector {
-  constructor({ width = 320 } = {}) {
-    this.W = width; this.cv = document.createElement('canvas'); this.ctx = this.cv.getContext('2d', { willReadFrequently: true });
-    this.tracks = []; this.nextId = 1;
-  }
-  detect(video, projector = null) {
-    const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return [];
-    const W = this.W, H = Math.round(W * vh / vw), sc = vw / W;
-    this.cv.width = W; this.cv.height = H;
+  constructor({ width = 1280 } = {}) { this.max = width; this.cv = document.createElement('canvas'); this.ctx = this.cv.getContext('2d', { willReadFrequently: true }); this.finder = new BallFinder(); this.track = new BallTracks(); }
+  detect(video, view) {
+    const vw = video.videoWidth, vh = video.videoHeight; if (!vw || !view?.R) return [];
+    const k = Math.min(1, this.max / Math.max(vw, vh)), W = Math.round(vw * k), H = Math.round(vh * k);
+    if (this.cv.width !== W || this.cv.height !== H) { this.cv.width = W; this.cv.height = H; }
     this.ctx.drawImage(video, 0, 0, W, H);
-    const d = this.ctx.getImageData(0, 0, W, H).data;
-    const N = W * H, val = new Uint8Array(N), mask = new Uint8Array(N);
-    const hist = new Uint32Array(256);
-    for (let i = 0, k = 0; i < N; i++, k += 4) { const mx = Math.max(d[k], d[k + 1], d[k + 2]); val[i] = mx; hist[mx]++; }
-    // 상위 1.5% 밝기를 적응 임계값으로 (최소 165)
-    let acc = 0, thr = 255; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > N * 0.015) { thr = v; break; } }
-    thr = Math.max(165, thr);
-    for (let i = 0, k = 0; i < N; i++, k += 4) {
-      const mx = val[i]; if (mx < thr) continue;
-      const mn = Math.min(d[k], d[k + 1], d[k + 2]);
-      if ((mx - mn) / mx < 0.22) mask[i] = 1;
-    }
-    const lab = new Int32Array(N), cands = []; let L = 0; const st = [];
-    for (let i = 0; i < N; i++) {
-      if (!mask[i] || lab[i]) continue;
-      L++; st.push(i); lab[i] = L;
-      let area = 0, sx = 0, sy = 0, x0 = W, y0 = H, x1 = 0, y1 = 0, sv = 0;
-      while (st.length) {
-        const j = st.pop(), x = j % W, y = (j / W) | 0;
-        area++; sx += x; sy += y; sv += val[j];
-        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-        if (area > 1500) continue;
-        for (const n of [j - 1, j + 1, j - W, j + W]) {
-          if (n < 0 || n >= N || lab[n] || !mask[n]) continue;
-          if ((n === j - 1 && x === 0) || (n === j + 1 && x === W - 1)) continue;
-          lab[n] = L; st.push(n);
-        }
-      }
-      const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-      if (area < 3 || area > 900) continue;
-      const aspect = bw / bh, fill = area / (bw * bh);
-      if (aspect < 0.55 || aspect > 1.8 || fill < 0.5) continue;
-      // 주변 고리 밝기
-      const pad = Math.max(2, Math.round(Math.max(bw, bh) * 0.8));
-      let rs = 0, rn = 0;
-      for (let y = Math.max(0, y0 - pad); y <= Math.min(H - 1, y1 + pad); y += 1) for (let x = Math.max(0, x0 - pad); x <= Math.min(W - 1, x1 + pad); x += 1) {
-        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) continue;
-        rs += val[y * W + x]; rn++;
-      }
-      const ring = rn ? rs / rn : 255, mean = sv / area, contrast = mean - ring;
-      if (contrast < 45) continue;
-      const cx = (sx / area) * sc, cy = (sy / area) * sc, r = Math.max(bw, bh) * sc / 2;
-      let dist = null, sizeOk = true;
-      if (projector) {
-        const g = projector.toGround(cx, cy, vw, vh);
-        if (g) {
-          dist = g.dist;
-          const expR = projector.focal(vh) * 0.02135 / Math.hypot(g.dist, projector.height);
-          sizeOk = r / expR > 0.33 && r / expR < 3.5;
-        }
-      }
-      if (!sizeOk) continue;
-      cands.push({ x: cx, y: cy, r, score: fill * Math.min(1, contrast / 100), dist });
-    }
-    // 추적: 최근접 매칭, 3프레임 이상 연속이면 확정
-    const R = 14 * sc;
-    for (const t of this.tracks) t.seen = false;
-    for (const c of cands.sort((a, b) => b.score - a.score).slice(0, 12)) {
-      let best = null, bd = R;
-      for (const t of this.tracks) { const dd = Math.hypot(t.x - c.x, t.y - c.y); if (!t.seen && dd < bd) { bd = dd; best = t; } }
-      if (best) { Object.assign(best, { x: best.x * 0.4 + c.x * 0.6, y: best.y * 0.4 + c.y * 0.6, r: c.r, dist: c.dist, score: c.score }); best.hits++; best.miss = 0; best.seen = true; }
-      else this.tracks.push({ id: this.nextId++, ...c, hits: 1, miss: 0, seen: true });
-    }
-    for (const t of this.tracks) if (!t.seen) t.miss++;
-    this.tracks = this.tracks.filter(t => t.miss < 4);
-    return this.tracks.filter(t => t.hits >= 3).sort((a, b) => b.hits * b.score - a.hits * a.score).slice(0, 3);
+    const g = groundView({ ...view, f: view.f * k }, W, H);
+    return this.track.add(this.finder.find(this.ctx.getImageData(0, 0, W, H).data, W, H, g.expR, { minQ: 0.2 }).map(b => ({ ...b, ...g.locate(b) }))).map(t => ({ ...t, x: t.x / k, y: t.y / k, r: t.r / k }));
   }
+}
+// 화면 점 ↔ 땅: 그 자리에 놓인 공의 예상 크기 · 방향 · 거리
+export function groundView({ R, f, eye = 1.45, screenAngle = 0 }, W, H, maxDepth = 12) {
+  const h = eye - BALL_R, a = screenAngle * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
+  const down = (x, y) => { const u = (x - W / 2) / f, v = -(y - H / 2) / f; return -(R[2][0] * (u * ca - v * sa) + R[2][1] * (u * sa + v * ca) - R[2][2]); }; // 광축 1m마다 내려가는 높이
+  const opt = { f, cx: W / 2, cy: H / 2, screenAngle };
+  return {
+    expR: (x, y) => { const d = down(x, y); return d * maxDepth > h ? f * BALL_R * d / h : 0; },
+    locate: b => {
+      const v = unproject(R, b.x, b.y, opt), ax = -(v.x * R[0][2] + v.y * R[1][2] + v.z * R[2][2]), flat = Math.hypot(v.x, v.y), g = groundHit(v, { eye: h, tiltErrDeg: 1 });
+      const bySize = f * BALL_R / b.r / ax * flat, e = fuse([{ v: g.h, sd: g.err, src: 'tilt' }, { v: bySize, sd: bySize * Math.hypot(0.04, 0.35 / b.r), src: 'size' }]);
+      return { v, dist: e ? e.v : g.h, err: e ? Math.max(e.sd, 0.1) : g.err, bearing: g.bearing };
+    },
+  };
+}
+export class BallTracks {
+  constructor() { this.list = []; this.no = []; this.id = 1; }
+  add(found) {
+    const ang = (a, b) => Math.acos(Math.min(1, a.x * b.x + a.y * b.y + a.z * b.z)) * 180 / Math.PI;
+    for (const t of this.list) t.seen = false;
+    for (const b of found) {
+      if (this.no.some(n => ang(n, b.v) < 2.5)) continue; // '공 아니에요'라고 한 곳
+      let m = null, d = 3; for (const t of this.list) { const a = ang(t.v, b.v); if (!t.seen && a < d && Math.abs(Math.log(t.dist / b.dist)) < 0.6) { d = a; m = t; } }
+      if (!m) { this.list.push({ id: this.id++, ...b, mq: b.q, hits: 1, miss: 0, seen: true }); continue; }
+      const k = Math.max(0.15, 1 / (m.hits + 1)), dist = m.dist + (b.dist - m.dist) * k, mq = m.mq + (b.q - m.mq) * k;
+      Object.assign(m, b, { dist, mq, err: Math.max(0.1, m.err + (b.err - m.err) * k), hits: m.hits + 1, miss: 0, seen: true });
+    }
+    for (const t of this.list) if (!t.seen) t.miss++;
+    this.list = this.list.filter(t => t.miss < (t.hits > 4 ? 6 : 2));
+    // sure = 공이 거의 확실 · 아니면 '공일 수도' (풀에 반쯤 묻힌 것 등, 더 오래 봐야 보여 줌)
+    for (const t of this.list) t.sure = t.hits >= 3 && t.mq >= 0.5;
+    return this.list.filter(t => t.miss < 3 && (t.sure || t.hits >= 7)).sort((a, b) => b.sure - a.sure || b.mq - a.mq).slice(0, 3);
+  }
+  reject(t) { this.no.push(t.v); this.list = this.list.filter(x => x.id !== t.id); }
 }

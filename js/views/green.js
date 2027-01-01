@@ -40,6 +40,7 @@ export default {
     // 📷 그린에 들어오면 늘 '직접 재기 + ③ 카메라로 보기'가 먼저 (대회 모드는 퍼팅 라인 금지라 ① 재기)
     //   예외: 계산 화면을 열려고 누른 곳은 #/green?measure(① 재기) · #/green?map(② 그린 지도)
     const want = (location.hash.match(/\?(?:.*&)?(ar|measure|map)\b/) || [])[1];
+    realTried = false; manOpen = want === 'measure';
     if (want === 'measure' || want === 'map') G.tab = want;
     else { G.src = bestSrc(G, activeHole()); G.prevTab = 'measure'; G.tab = allowed('puttLine') ? 'ar' : 'measure'; G.arMode = null; G.arPanel = false; }
     App_.greenAR = false;
@@ -61,7 +62,7 @@ export default {
   },
   unmount() { stopAR(); mapSheetPage(false); metronome(false); metroOn = false; saveG(); },
   // 아래 메뉴 '그린': 이미 그린 화면이면 다시 불러오지 않고 바로 AR 그린 리딩
-  openAR() { arLock = null; if (G.tab !== 'ar') G.prevTab = G.tab; G.src = bestSrc(G, activeHole()); G.tab = 'ar'; G.arMode = null; G.result = null; saveG(); render(); }, // 메뉴 '그린'도 직접 재기 + 카메라
+  openAR() { arLock = null; realTried = false; if (G.tab !== 'ar') G.prevTab = G.tab; G.src = bestSrc(G, activeHole()); G.tab = 'ar'; G.arMode = null; G.result = null; saveG(); render(); }, // 메뉴 '그린'도 직접 재기 + 카메라
   onHole() { G.holeN = null; this.mount(el_, App_); },
 };
 
@@ -180,6 +181,16 @@ function confidence(geo) {
   return n === 0 ? 0.2 : Math.min(0.8, 0.45 + n * 0.08 + (precise ? 0.08 : 0) - (G.D > 8 ? 0.1 : 0));
 }
 
+// 📷 그린 비추기: 깊이를 재는 폰이면 실제 표면에 등고선이 붙는 카메라 · 아니면 잰 기울기로 그리는 카메라
+let realTried = false, manOpen = false;
+const realCam = d => d?.ok && (d.kind === 'depth' || d.kind === 'lidar');
+async function openCam() {
+  depth = await depthInfo(); const canSlope = allowed('greenSlope'), web = () => { realTried = true; G.prevTab = 'measure'; G.tab = 'ar'; G.arMode = allowed('puttLine') ? null : 'distance'; saveG(); render(); };
+  if (!realCam(depth) && !(depth?.ok && !canSlope)) return web();
+  if (G.tab !== 'measure') { G.tab = 'measure'; saveG(); render(); }
+  if (await runDepth(canSlope) === false) web(); // 열지 못하면 일반 카메라로
+}
+
 // ---------- 렌더 ----------
 function render() {
   stopAR();
@@ -190,16 +201,27 @@ function render() {
   const E = easy();
   const mapMode = G.tab === 'map' && canSlope; // 📱 그린 지도: 그림은 판 위 보이는 칸 전체 · 제목·탭·버튼·결과는 지도 위 아래 판
   mapSheetPage(mapMode);
-  const page = `<h2>🟢 ${E ? '그린 읽기' : '그린 리딩 · 퍼팅'}</h2>
+  // 화면에는 두 가지만: 📷 그린 비추기 (등고선·거리·경사·칠 방향을 한 번에) · 🗺️ 그린 지도 (잰 결과) — 손으로 넣는 것은 접어 둠
+  const hasMap = canSlope && (G.scan || gridName || G.D > 0), cam = canLine || canSlope;
+  const page = mapMode ? `<div class="row"><h2 class="grow" style="margin:0">🗺️ 그린 지도</h2><button class="btn small" id="gCam">📷 그린 비추기</button><button class="btn small" id="gBackB" aria-label="그린 읽기로">✕</button></div><div id="tabBody"></div><div id="result"></div>`
+    : G.tab !== 'measure' ? '<div id="tabBody"></div><div id="result"></div>' : `<h2>🟢 그린 읽기</h2>
+    <button class="btn primary block g-cam" id="gCam">${cam ? '📷 그린 비추기' : '📏 카메라로 거리 재기'}</button>
+    <p class="sub center">${cam ? '비추면 등고선이 나와요. 공과 홀을 찍으면 거리와 칠 방향까지 나와요.' : '공과 홀을 찍으면 거리가 나와요.'}</p>
+    <div id="result"></div>
+    ${hasMap ? '<button class="btn block" id="gMap">🗺️ 그린 지도 보기</button>' : ''}
+    <details class="lost-more" id="gMan"${manOpen ? ' open' : ''}><summary>카메라 없이 직접 넣기</summary>
     <div class="seg" id="srcSeg"><button data-v="onsite" class="${G.src === 'onsite' ? 'on' : ''}">${E ? '직접 재기' : '현장 측정'}</button>${G.scan ? `<button data-v="scan" class="${G.src === 'scan' ? 'on' : ''}">📏 ${E ? '카메라 스캔' : '깊이 스캔'}</button>` : ''}${gridName ? `<button data-v="grid" class="${G.src === 'grid' ? 'on' : ''}">${E ? '그린 지도' : '그린맵'}</button>` : ''}</div>
     ${G.src === 'onsite' && allowed('greenSlope') ? `<div class="shp-box"><div class="shp-lab">그린 모양 <span class="sub">(눈으로 본 것 · 선택)</span></div>${shapeHTML(G.D || 0)}</div>` : ''}
-    <div class="seg" id="tabSeg" style="margin-top:10px"><button data-v="measure" class="${G.tab === 'measure' ? 'on' : ''}">${E ? '① 재기' : '③ 측정'}</button><button data-v="map" class="${G.tab === 'map' ? 'on' : ''}">${E ? '② 그린 지도' : '④ 그린맵'}</button><button data-v="ar" class="${G.tab === 'ar' ? 'on' : ''}">${E ? '③ 카메라로 보기' : '⑤ AR 리딩'}</button></div>
-    <div id="tabBody"></div><div id="result"></div>`;
+    ${canLine ? '<button class="btn block" id="gWeb" style="margin-top:8px">📷 일반 카메라로 보기 (잰 값으로 그리기)</button>' : ''}<div id="tabBody"></div></details>`;
   el_.innerHTML = mapMode ? `<div class="g-back" id="gBack"></div>` + sheetHTML(page, '그린 판 크게·작게') : page;
   if (mapMode) $('#mGrip').onclick = () => { $('#mSheet').classList.toggle('tall'); document.documentElement.classList.toggle('msheet-tall'); setTimeout(() => G.tab === 'map' && $('#tabBody') && mapTab($('#tabBody')), 280); }; // 판 크기가 바뀌면 그린을 다시 그림
   $$('#srcSeg button').forEach(b => b.onclick = () => { G.src = b.dataset.v; G.result = null; G.gBall = G.gHole = null; if (b.dataset.v === 'onsite' && allowed('puttLine')) { if (G.tab !== 'ar') G.prevTab = G.tab; G.tab = 'ar'; G.arMode = null; } saveG(); render(); }); // 직접 재기 = 카메라로 보기가 먼저
   bindShape(el_, 'shp', render);
-  $$('#tabSeg button').forEach(b => b.onclick = () => { if (b.dataset.v === 'ar' && G.tab !== 'ar') G.prevTab = G.tab; G.tab = b.dataset.v; saveG(); render(); });
+  const go = t => { G.tab = t; G.arMode = null; saveG(); render(); };
+  $('#gCam')?.addEventListener('click', openCam);
+  $('#gWeb')?.addEventListener('click', () => { realTried = true; G.prevTab = 'measure'; go('ar'); });
+  $('#gMap')?.addEventListener('click', () => go('map')); $('#gBackB')?.addEventListener('click', () => go('measure'));
+  $('#gMan')?.addEventListener('toggle', e => { manOpen = e.target.open; });
   const body = $('#tabBody');
   if (G.tab === 'measure') measureTab(body, canSlope);
   else if (G.tab === 'map') { if (!canSlope) body.innerHTML = lockedCard(FEATURE_NAMES.greenSlope); else mapTab(body); }
@@ -213,7 +235,7 @@ function measureTab(body, canSlope) {
   const isGrid = geo.kind === 'grid';
   const E = easy();
   body.innerHTML = `${depthCard()}<div class="card"><div class="row"><b class="grow">${E ? '공에서 홀까지 거리' : '③ 공 ↔ 홀컵 거리'}</b>${isGrid ? `<span class="pill">${E ? '그린 지도' : '그린맵 좌표'}</span>` : G.distSrc ? `<span class="pill">${esc(G.distSrc)}</span>` : ''}</div>
-      ${isGrid ? `<div class="big" style="margin-top:6px">${geo.D.toFixed(1)}<small>m</small></div><p class="sub">${E ? '② 그린 지도에서 공·홀 위치를 바꿀 수 있어요.' : '그린맵 탭에서 공·홀 위치를 바꿀 수 있습니다.'}</p>`
+      ${isGrid ? `<div class="big" style="margin-top:6px">${geo.D.toFixed(1)}<small>m</small></div><p class="sub">${E ? '그린 지도에서 공·홀 위치를 바꿀 수 있어요.' : '그린맵 탭에서 공·홀 위치를 바꿀 수 있습니다.'}</p>`
       : `<div class="row" style="margin-top:6px"><input type="number" id="dIn" inputmode="decimal" step="0.1" min="0.5" max="40" value="${G.D || ''}" placeholder="거리 (m)" style="max-width:140px;font-size:22px;font-weight:800"><span class="sub">m</span></div>
          <div class="grid3" style="margin-top:8px"><button class="btn small" id="dSteps">👣 걸어서</button><button class="btn small" id="dCam">📷 카메라로</button><button class="btn small" id="dGps">📍 위치로</button></div>
          <p class="sub">${E ? '먼 거리(10m 넘게)는 걸어서, 가까운 거리(5m 안)는 카메라로 재면 정확해요. 위치로 재기는 몇 m 틀릴 수 있어요.' : '10m 이상은 걸음 측정, 5m 이내는 카메라 탭이 정확합니다. GPS는 오차 3~5m라 참고용.'}</p>`}</div>
@@ -241,8 +263,7 @@ function measureTab(body, canSlope) {
     const h = activeHole(), pin = h?.pin; if (!pin || !Sensors.pos) return toast('깃발 위치와 내 위치를 알아야 잴 수 있어요 · 걸어서 재기를 써 보세요', 3500);
     addDist(distance(Sensors.pos, pin), 'gps', { acc: Sensors.pos.acc }); saveG(); render();
   });
-  $('#calc').onclick = compute;
-  $('#depthGo')?.addEventListener('click', () => runDepth(canSlope));
+  $('#calc').onclick = () => { compute(); $('#result')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
   if ($('#tapeGo')) $('#tapeGo').onclick = tapeSheet;
   $('#surveyGo')?.addEventListener('click', runSurvey);
 }
@@ -251,7 +272,8 @@ function measureTab(body, canSlope) {
 function depthCard() {
   if (!depth?.ok) return '';
   const E = easy(), sc = G.scan;
-  return `<div class="card dp-card"><button class="dp-go" id="depthGo"><i>📏</i><span><b>${sc ? '다시 재기' : E ? '카메라로 한 번에 재기' : '깊이 카메라로 측정'}</b><small>${E ? '공 → 홀을 찍고 그린을 한 번 비추면 거리와 높낮이를 재요' : `${KIND_WORD[depth.kind] || '카메라'} · 거리(cm) + 그린 높이 지도`}</small></span><em>›</em></button>
+  if (!sc && !allowed('greenSlope')) return '';
+  return `<div class="card dp-card">
     ${sc ? `<div class="dp-res"><div><small>거리</small><b>${sc.D.toFixed(2)}m</b></div><div><small>${sc.dh >= 0 ? '오르막' : '내리막'}</small><b>${Math.abs(sc.dh * 100).toFixed(0)}cm</b></div><div><small>믿음</small><b>${confWord(sc.conf)}</b></div></div>
       <p class="sub">${esc(KIND_WORD[sc.kind] || '카메라')}${sc.planeOnly ? ' · 그린을 덜 비춰서 평균 기울기만 썼어요' : ` · 길의 ${Math.round(sc.coverage * 100)}%를 봤어요`}</p>` : ''}
     ${sc?.rawD ? `<button class="dp-sv" id="tapeGo">📐 줄자로 정밀하게 맞추기 <small>(${S.settings.depthCal?.length ? `${S.settings.depthCal.length}번 맞춤 · ±${(depthScale(S.settings.depthCal).scaleSd * 100).toFixed(1)}%` : '지금 ±1%'})</small></button>` : ''}
@@ -312,7 +334,7 @@ async function runDepth(canSlope) {
     const wv0 = allowed('windAdjust') ? windView(App_?.weather) : null;
     await liveDepth({ mode: 'green', wind: { decl: declination(), ...depthScale(S.settings.depthCal), ...(wv0 ? { windSpeed: wv0.speed, windFrom: wv0.from, windGust: wv0.gust || 0, windNote: windNote(wv0) } : {}) }, onScan: r => { lastScan = r; take(r); G.result = null; render(); compute(); return greenOverlay(r, null, { info: info() }); } });
     liveSend = null; render();
-  } catch (e) { liveSend = null; toast('재지 못했어요: ' + (e?.message || e), 4000); }
+  } catch (e) { liveSend = null; toast('재지 못했어요: ' + (e?.message || e), 4000); return false; }
 }
 function slopeText(m) {
   const along = m.gy * 100, cross = m.gx * 100;
@@ -449,7 +471,7 @@ function renderResult(canLine) {
   if (E && canLine && r.conf >= 0.4 && !(currentMode() === 'practice' && G.training && !G.revealed)) return renderEasyResult(box, r, head);
   if (!canLine) { box.innerHTML = head.replace(/<p class="sub"[\s\S]*?<\/p>/, '') + lockedCard(FEATURE_NAMES.puttLine); return; }
   if (r.conf < 0.4) {
-    box.innerHTML = head + (E ? `<div class="card"><b>기울기를 더 재야 어떻게 칠지 알려 드릴 수 있어요</b><p class="sub">① 재기에서 기울기를 두 곳 이상 재 주세요.</p></div>`
+    box.innerHTML = head + (E ? `<div class="card"><b>기울기를 더 재야 어떻게 칠지 알려 드릴 수 있어요</b><p class="sub">[📷 그린 비추기]로 재거나, [카메라 없이 직접 넣기]에서 기울기를 두 곳 이상 재 주세요.</p></div>`
       : `<div class="card"><b>신뢰도가 낮아 라인 대신 경사 정보만 표시합니다</b><p class="sub">경사를 2곳 이상 측정하거나 정밀(180°) 모드를 쓰면 라인을 보여드립니다.</p></div>`); return;
   }
   const training = currentMode() === 'practice' && G.training && !G.revealed;
@@ -526,7 +548,7 @@ function renderEasyResult(box, r, head) {
 let tapMode = null;
 function mapTab(body) {
   const geo = geometry();
-  if (geo.D < 0.3 && geo.kind === 'onsite') { body.innerHTML = `<div class="card">${easy() ? '① 재기에서 공에서 홀까지 거리를 먼저 넣어 주세요.' : '측정 탭에서 거리를 먼저 입력하세요.'}</div>`; return; }
+  if (geo.D < 0.3 && geo.kind === 'onsite') { body.innerHTML = `<div class="card">${easy() ? '공에서 홀까지 거리를 먼저 재 주세요.' : '측정 탭에서 거리를 먼저 입력하세요.'}</div>`; return; }
   if (G.g3 && geo.kind === 'grid') {
     const gi = gridInfo(), b = gridBounds(gi.grid), surf = buildSurface(geo.spec);
     const ins = gi.grid.mask ? geo.inside : ovalInside(b);
@@ -567,6 +589,11 @@ function mapTab(body) {
 //  거리 링 격자(지형 따라 휨) · 경사 흐름 입자 · 퍼팅 라인 점선(굴러가는 공 미리보기) · 홀 거리 태그 · 오르막/내리막 · 물 흐름 나침반
 //  휴대폰 기울기로 바로 표시, 홀컵 1탭으로 피치·요 보정, 이후 나침반으로 좌우 회전을 따라감
 function arTab(body, canLine) {
+  // 메뉴에서 '그린'을 누르면 더 누를 것 없이 바로 재는 카메라로
+  if (!realTried && !G.arMode && allowed('greenSlope') && window.Capacitor?.isNativePlatform?.() && (!depth || realCam(depth))) {
+    realTried = true; body.innerHTML = '<p class="sub center">📷 카메라를 여는 중…</p>';
+    depthInfo().then(d => { depth = d; if (G.tab !== 'ar' || !el_?.isConnected || !body.isConnected) return; realCam(d) ? openCam() : render(); }); return;
+  }
   const geo0 = geometry();
   const distMode = G.arMode === 'distance' && geo0.kind === 'onsite';
   const needD = !distMode && geo0.kind === 'onsite' && geo0.D < 0.3; // 직접 재기인데 거리가 아직 없음 → 홀컵을 누르면 바로 재기
@@ -622,7 +649,7 @@ function arTab(body, canLine) {
   calBtn();
   if (distMode) msg.textContent = '화면에서 홀컵을 탭하세요 (휴대폰 기울기로 거리 계산)';
   else if (!canLine) msg.textContent = '대회 모드: 퍼팅 길은 규칙상 보여 줄 수 없어요';
-  else if (needD) msg.innerHTML = `👆 <b>화면의 홀컵을 누르면</b> 거리를 재고 안내선을 바로 그려요${canSlope && !topo?.lines.length && !ridges.length ? '<br><small>경사를 아직 안 재서 평평하게 보여요 · ✕ → ① 재기의 <b>기울기 재기</b>(휴대폰을 그린에 눕혀 2초)를 하면 등고선·능선이 바로 나와요</small>' : ' <small>(⚙ 설정에서 숫자로 넣어도 돼요)</small>'}`;
+  else if (needD) msg.innerHTML = `👆 <b>화면의 홀컵을 누르면</b> 거리를 재고 안내선을 바로 그려요${canSlope && !topo?.lines.length && !ridges.length ? '<br><small>경사를 아직 안 재서 평평하게 보여요 · ✕ → 직접 넣기의 <b>기울기 재기</b>(휴대폰을 그린에 눕혀 2초)를 하면 등고선·능선이 바로 나와요</small>' : ' <small>(⚙ 설정에서 숫자로 넣어도 돼요)</small>'}`;
   else if (geo.D < 0.3) msg.textContent = '먼저 측정 탭에서 거리를 입력하세요';
   else msg.textContent = arLock == null ? '카메라를 따라가요 · 홀을 누르면 고정돼요' : '✅ 홀에 고정했어요';
   let waitMsg = null; // 방향 센서를 기다리는 동안 덮어쓴 안내 (센서가 오면 되돌림)
@@ -635,7 +662,7 @@ function arTab(body, canLine) {
     else { arLock = null; if (geo.kind === 'onsite') { G.lineBrg = null; arBrg = null; saveG(); } tapPt = null; calGap = null; calBtn(); msg.textContent = '카메라를 따라가요 · 홀을 누르면 고정돼요'; } };
   // 📏 이 화면의 선은 잰 기울기로 계산한 것 → 깊이 카메라가 되는 폰이면 실제 표면에 붙는 AR로 바로 갈 수 있게
   const real = $('#arReal'); if (real) depthInfo().then(d => { depth = d; real.hidden = !d.ok; }); // 깊이를 못 쓰는 폰·웹에서는 숨김
-  if (real) real.onclick = () => { stopAR(); G.prevTab = 'measure'; G.tab = 'measure'; saveG(); render(); runDepth(true); };
+  if (real) real.onclick = () => { stopAR(); openCam(); };
   openCamera(video).then(stop => { camStop = stop; loop(); }).catch(e => { msg.textContent = '카메라를 열 수 없습니다: ' + e.message + ' (HTTPS·권한 확인)'; });
   cv.onclick = e => {
     if (!Rm || !popt) return toast('방향 센서를 기다리는 중이에요');
@@ -890,10 +917,10 @@ function arPanelHTML(geo) {
       <div class="gp-sec"><div class="gp-lab">공에서 홀까지</div>
         ${onsite ? `<div class="gp-dist"><button class="gp-step" data-dd="-0.5" aria-label="0.5m 줄이기">−</button><b>${(G.D || 0).toFixed(1)}<small>m</small></b><button class="gp-step" data-dd="0.5" aria-label="0.5m 늘리기">＋</button></div>
           <div class="gp-row"><button class="gp-btn" id="apCam">${icon('camera')}카메라로 다시 재기</button>${depth?.ok ? `<button class="gp-btn" id="apDepth">${icon('ruler')}카메라로 한 번에 재기</button>` : ''}</div>`
-        : `<div class="gp-dist"><b>${geo.D.toFixed(1)}<small>m</small></b></div><p class="gp-note">공·홀 위치는 ② 그린 지도에서 눌러 바꿔요</p>`}</div>
+        : `<div class="gp-dist"><b>${geo.D.toFixed(1)}<small>m</small></b></div><p class="gp-note">공·홀 위치는 그린 지도에서 눌러 바꿔요</p>`}</div>
       ${allowed('greenSlope') && geo.D >= 0.3 ? profileHTML(geo) : ''}
       <div class="gp-sec"><div class="gp-lab">그린 빠르기</div><div class="seg" id="apSpd">${[[8, '🐢 느려요'], [10, '🙂 보통'], [12, '🐇 빨라요']].map(([v, n]) => `<button data-st="${v}" class="${speedWord(G.stimp) === speedWord(v) ? 'on' : ''}">${n}</button>`).join('')}</div></div>
-      <div class="gp-sec gp-row"><button class="gp-btn" data-go="measure">${icon('ruler')}① 재기 화면</button>${allowed('greenSlope') ? `<button class="gp-btn" data-go="map">${icon('map')}② 그린 지도</button>` : ''}</div>
+      <div class="gp-sec gp-row"><button class="gp-btn" data-go="measure">${icon('ruler')}직접 넣기</button>${allowed('greenSlope') ? `<button class="gp-btn" data-go="map">${icon('map')}그린 지도</button>` : ''}</div>
     </div>`;
 }
 // 퍼팅 길 단면 (공 → 홀 높낮이 그래프) + 화면 선 보는 법
@@ -924,8 +951,8 @@ function bindArPanel(geo) {
   pan.querySelectorAll('[data-dd]').forEach(b => b.onclick = () => { addDist(Math.max(0.5, Math.round(((G.D || 0) + +b.dataset.dd) * 10) / 10), 'typed'); redo(); });
   $$('#apSpd button').forEach(b => b.onclick = () => { G.stimp = +b.dataset.st; S.settings.stimp = G.stimp; save('settings'); redo(); });
   $('#apCam')?.addEventListener('click', () => { G.arMode = 'distance'; G.distBack = 'ar'; G.arPanel = false; saveG(); render(); });
-  $('#apDepth')?.addEventListener('click', () => { G.arPanel = false; G.tab = 'measure'; saveG(); render(); setTimeout(() => $('#depthGo')?.click(), 150); });
-  pan.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { G.arPanel = false; G.tab = b.dataset.go; saveG(); render(); });
+  $('#apDepth')?.addEventListener('click', () => { G.arPanel = false; openCam(); });
+  pan.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { G.arPanel = false; manOpen = b.dataset.go === 'measure'; G.tab = b.dataset.go; saveG(); render(); });
   void geo;
 }
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));

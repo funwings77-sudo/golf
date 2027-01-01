@@ -26,6 +26,7 @@ final class SurfaceLines {
         final float[][] w; final int[] c; final float[] wd; final boolean[] dash;
         final float[][] lw; final String[] lt; final int[] lc;
         float step = 0; // 등고선 간격(m) · 0 = 없음
+        float early = 0; // 임시 등고선 간격(m) · 0 = 없음 (충분히 재면 저절로 사라지고 정밀한 선만 남음)
         boolean[] terrain; // 앱이 보낸 선 가운데 지형(등고선·격자)인 것
         boolean[] fill; // 안쪽이 더 높은 닫힌 등고선 → 옅게 칠함 (겹칠수록 진해져 높은 곳이 진하게 보임) · null = 없음
         Lines(float[][] w, int[] c, float[] wd, boolean[] dash, float[][] lw, String[] lt, int[] lc) { this.w = w; this.c = c; this.wd = wd; this.dash = dash; this.lw = lw; this.lt = lt; this.lc = lc; }
@@ -188,9 +189,20 @@ final class SurfaceLines {
         // 간곡선: 줄이 적은 완만한 표면이면 반 칸 높이를 점선으로
         if (levels > 0 && levels < 6 && step / 2 >= min * 0.5f) for (Map.Entry<Integer, List<float[]>> en : iso(h, level, ox, oz, step, 0.5f, k0).entrySet())
             for (float[] p : en.getValue()) if (length(p) > 0.3f) o.add(p, heightColor(((en.getKey() + 0.5f) * step - lo) / (hi - lo)), 1.1f, true);
-        mesh(o, full, ox, oz, things ? 0.3f : levels < 3 ? 1f : 0.45f);
-        Lines r = o.done(); r.step = levels > 0 ? step : 0; return r;
+        float early = levels < 6 && step > 0.021f ? early(o, full, sg, level, ox, oz, want, min, levels > 0 ? step : 1f, lo, hi) : 0;
+        mesh(o, full, ox, oz, things ? 0.3f : levels < 3 && early == 0 ? 1f : 0.45f);
+        Lines r = o.done(); r.step = levels > 0 ? step : 0; r.early = early; return r;
     }
+    // 임시 등고선: 처음 몇 장은 오차가 커서 촘촘한 줄을 못 믿음 → 넓게(1m) 매끈하게 맞춘 면에서 옅고 가는 줄을 먼저 보여 줌 · 더 재면 정밀한 줄로 바뀜
+    private float early(Out o, float[] full, float[] sg, boolean[] level, int ox, int oz, float want, float min, float step, float lo, float hi) {
+        float s = pick(want, Math.max(0.02f, min * 0.4f)); if (s >= step * 0.9f) return 0; // 남은 오차보다 촘촘하게는 안 그림 · 정밀한 줄이 2cm가 되면 더는 안 씀
+        float[] p = full.clone(); curve(p, sg, 20, 1.5); int n = 0;
+        for (Map.Entry<Integer, List<float[]>> en : iso(p, level, ox, oz, s, 0, zero0(lo, s)).entrySet()) { float y = en.getKey() * s; if (Math.abs(y / step - Math.rint(y / step)) < 0.01) continue; boolean any = false; // 정밀한 줄과 겹치는 높이는 뺌
+            for (float[] l : en.getValue()) if (length(l) > 0.4f) { o.add(l, heightColor((y - lo) / (hi - lo)) & 0xFFFFFF | 0x99000000, EARLY_W, false); any = true; } if (any) n++; }
+        return n > 0 ? s : 0;
+    }
+    static final float EARLY_W = 1.2f;
+    private static int zero0(float lo, float s) { return Math.round(lo / s); }
     // ---------- 사물 감싸기 ----------
     private static final class View { final float[] d, m; final int w, h; final float fx, fy, cx, cy; View(float[] d, int w, int h, float fx, float fy, float cx, float cy, float[] m) { this.d = d; this.w = w; this.h = h; this.fx = fx; this.fy = fy; this.cx = cx; this.cy = cy; this.m = m; } }
     private View view;

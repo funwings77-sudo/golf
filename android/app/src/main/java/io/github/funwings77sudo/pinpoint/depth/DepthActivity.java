@@ -417,8 +417,8 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             if (finishReq && ballA != null && holeA != null && step != 3 && step != 4) { step = 3; showStep(); writeResult(); return; }
             if (step == 4) { if (depthOn && tracking) surfaceFrame(frame, cam); liveFrame(frame, cam, tracking && ov != null ? withSurface(ov, surfLines, cam.getPose().getTranslation()) : ov); } // 잰 뒤에도 사물·그린을 감싸는 선은 계속
             else if (step < 3 && scanWanted && !survey) {
-                if (!tracking) surfLines = null; else if (depthOn) surfaceFrame(frame, cam);
-                SurfaceLines.Lines sl = surfLines; boolean real = sl != null && sl.w.length > 0;
+                if (tracking) trackAt = System.nanoTime(); if (tracking && depthOn) surfaceFrame(frame, cam);
+                SurfaceLines.Lines sl = surfLines; boolean real = sl != null && sl.w.length > 0 && System.nanoTime() - trackAt < 400_000_000L; // 위치를 잠깐 놓쳐도 깜빡이지 않음 · 다시 잡으면 재 둔 선이 바로 나옴
                 liveFrame(frame, cam, real ? sl : tracking ? foundFloor(cam) : null);
                 help(cam, tracking); overlay.help(bigHelp(cam, tracking, real)); surfStatus(cam, tracking, real);
             }
@@ -646,9 +646,10 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
         return depthN > 0 && !badScale && midD > 0 && midD < 0.35f ? "너무 가까워요\n50cm 넘게 떨어져 주세요" : "굴곡을 재는 중이에요\n폰을 옆으로 30cm쯤 천천히 왔다 갔다 해 주세요";
     }
     // 지금 선이 무엇인지 · 안 잡히면 왜 그런지 알려 줌 (글자가 깜빡이지 않게 0.8초에 한 번까지)
+    private long trackAt = 0;
     private void surfStatus(Camera cam, boolean tracking, boolean real) {
         String s;
-        if (real) s = "✔ 실제 표면에 맞췄어요 · 같은 높이를 이은 선 · 노랑 = 능선 · 진한 파랑 = 골" + (surfLines != null && surfLines.step > 0 ? String.format(Locale.KOREA, "\n등고선 간격 %s (굵은 줄은 5줄마다) · 오래 비출수록 정밀해져요", surfLines.step < 0.0099f ? "0.5cm" : Math.round(surfLines.step * 100) + "cm") : "\n평평해서 등고선 대신 격자를 깔았어요");
+        if (real) { SurfaceLines.Lines l = surfLines; s = l == null ? surfMsg : l.early > 0 ? "대략의 등고선이에요 · 계속 비추면 정밀해져요" : l.step > 0 ? "✔ 등고선 한 줄 = " + (l.step < 0.0099f ? "0.5" : String.valueOf(Math.round(l.step * 100))) + "cm" : "✔ 평평해요"; }
         else if (!tracking) {
             TrackingFailureReason r = cam.getTrackingFailureReason();
             s = "아직 주변을 못 알아봤어요 (" + (lostAt == 0 ? 0 : (System.nanoTime() - lostAt) / 1_000_000_000L) + "초 · " + r + ")\n" + (r == TrackingFailureReason.INSUFFICIENT_LIGHT ? "▶ 어두워요. 더 밝은 곳에서 비춰 주세요"
@@ -663,7 +664,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
     private void surfaceFrame(Frame frame, Camera cam) {
         long now = System.nanoTime(); if (surfBusy || now - surfAt < 50_000_000L) return;
         final Shot q = shot(frame, cam, depthTs); if (q == null) return; // 깊이가 아직 없거나 같은 장
-        depthTs = q.ts; surfAt = now; if (!sane(q)) { surfLines = null; return; } final boolean draw = now - linesAt > 300_000_000L; if (draw) linesAt = now; final Shot f = draw ? (q.c == null ? q : dense(frame, cam)) : null; surfBusy = true;
+        depthTs = q.ts; surfAt = now; if (!sane(q)) return; /* 나쁜 한 장은 건너뛰고 지금 선은 그대로 둠 */ final boolean draw = now - linesAt > (depthN < 30 ? 120_000_000L : 300_000_000L); /* 처음에는 더 자주 */ if (draw) linesAt = now; final Shot f = draw ? (q.c == null ? q : dense(frame, cam)) : null; surfBusy = true;
         surfPool.execute(() -> { try { surface.add(q.d, q.c, q.w, q.h, q.fx, q.fy, q.cx, q.cy, q.m); if (draw) surfLines = f == null ? surface.lines(q.m) : surface.lines(f.m, f.d, f.w, f.h, f.fx, f.fy, f.cx, f.cy); } catch (RuntimeException e) { android.util.Log.w("PinpointDepth", e); } finally { surfBusy = false; } });
     }
 

@@ -329,8 +329,8 @@ table.wedge td { font-weight: 800; } table.wedge td.guess { color: var(--sub); f
 .imm .ar-bar #arAcc { display: none; }
 .ar-slide { position: absolute; left: 14%; right: 14%; top: calc(40% + 96px); z-index: 3; accent-color: #c8f169; }
 /* 아래 메뉴 7칸: ☰ 더보기 · 그린 읽기 · 공 찾기 · (가운데) · 내 샷 기록 · 거리표 · 도구 */
-.bd-menu { grid-template-columns: repeat(3, 1fr) 1.35fr repeat(3, 1fr); padding: 6px 2px 8px; }
-.bd-menu > button span { font-size: 10.5px; }
+.bd-menu { grid-template-columns: 1fr 1fr 1.2fr 1fr; padding: 6px 2px 8px; }
+.bd-menu > button span { font-size: 13px; }
 .bd-menu > button i { font-size: 21px; }
 .bd-ctx:empty { display: none; }
 /* 위: 지금 할 일 큰 버튼(쳤어요/공 찾았어요/홀에 넣었어요) + 보조 · 아래 메뉴 가운데: ⛳ 골프 치기 */
@@ -341,3 +341,9 @@ table.wedge td { font-weight: 800; } table.wedge td.guess { color: var(--sub); f
 .bd-menu > button.mid { justify-self: center; width: 80px; height: 80px; min-height: 0; margin-top: -38px; border-radius: 50%; background: #0e1410; color: #c8f169; border: 3px solid #c8f169; box-shadow: 0 8px 22px rgba(0,0,0,.5); }
 .bd-menu > button.mid i { font-size: 26px; }
 .bd-menu > button.mid span { font-size: 12px; font-weight: 900; color: #c8f169; }
+/* 🔍 공 찾기: 화살표 하나 · 큰 버튼 하나 · 나머지는 접어 둠 */
+.lost-more { margin-top: 8px; } .lost-more summary { padding: 12px 4px; text-align: center; color: var(--sub); font-size: 15px; cursor: pointer; }
+#guide { padding: 2px 4px 6px; } #guide .big { font-size: 40px; line-height: 1.1; }
+.lost-cam .lost-say { text-align: center; font-size: 21px; font-weight: 800; padding: 14px 12px !important; }
+.drawer details summary { padding: 14px 16px; color: var(--sub); font-size: 15px; cursor: pointer; }
+.g-cam { min-height: 76px; font-size: 21px; }

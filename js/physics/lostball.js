@@ -6,16 +6,19 @@ import { rng, bearingVec, weightedStats, ellipsePoints, vecBearing, normAngle } 
 export function estimateLanding({
   start, bearing, sigmaBearing = 6, club = { carry: 180, sdDist: 0.08, roll: 0.06 },
   distFeel = 'normal', curve = 'straight', drift = 0, hazards = [], marks = [], n = 2500, seed = 3,
+  startSd = 0, prior = null, // startSd: 친 자리 오차(m) · prior: 카메라가 본 떨어진 곳 { x, y, sd }
 }) {
   const R = rng(seed);
   const feel = { short: 0.86, normal: 1, long: 1.12 }[distFeel] ?? 1;
   const curveShift = { left: -3, straight: 0, right: 3 }[curve] ?? 0; // 가리킨 방향이 "공이 사라진 쪽"이면 휨은 작게만 반영
   const parts = [];
   for (let i = 0; i < n; i++) {
+    if (prior && i < n * 0.85) { parts.push({ x: prior.x + R.gauss() * prior.sd, y: prior.y + R.gauss() * prior.sd, w: 1 }); continue; } // 나머지 15%는 잘못 봤을 때를 위해 넓게
     const b = bearing + curveShift + R.gauss() * sigmaBearing;
     const c = club.carry * feel * (1 + R.gauss() * (club.sdDist ?? 0.08) * (distFeel === 'normal' ? 1 : 0.8));
     const u = bearingVec(b);
-    let x = start.x + u.x * c + u.y * drift, y = start.y + u.y * c - u.x * drift;
+    const dr = drift * (1 + R.gauss() * 0.3); // 바람은 30%쯤 틀릴 수 있음
+    let x = start.x + R.gauss() * startSd + u.x * c + u.y * dr, y = start.y + R.gauss() * startSd + u.y * c - u.x * dr;
     // 런: 지형에 따라 감소 (숲·러프·벙커·물에서는 거의 굴러가지 않음)
     let rollF = 1;
     for (const hz of hazards) if (Math.hypot(x - hz.x, y - hz.y) <= hz.r) { rollF = hz.type === 'trees' ? 0.15 : hz.type === 'bunker' ? 0.05 : hz.type === 'water' ? 0 : 0.6; break; }
@@ -50,6 +53,24 @@ export function markSearched(est, at, r = 6, pDetect = 0.7) {
   const W = parts.reduce((a, p) => a + p.w, 0) || 1;
   parts.forEach(p => p.w /= W);
   return finalize({ ...est, parts: resampleIfNeeded(parts) });
+}
+
+// 카메라로 훑은 곳: cells = { 'i,j': 공이 있었다면 봤을 확률 } (한 칸 cell m) → 못 본 쪽의 확률이 올라감
+export function markSeen(est, cells, cell = 1.5) {
+  const parts = est.parts.map(p => { const k = cells[Math.floor(p.x / cell) + ',' + Math.floor(p.y / cell)]; return k ? { ...p, w: p.w * (1 - k) } : p; });
+  return finalize({ ...est, parts });
+}
+
+// 가장 있을 만한 한 곳: 둘레 3m 안에 확률이 가장 많이 모인 자리
+//  (평균은 부챗살 모양이거나 가운데를 이미 찾아봤을 때 엉뚱한 빈 곳을 가리킴) · prev와 비슷하면 그대로 둠 → 화살표가 왔다 갔다 하지 않게
+export function bestSpot(parts, prev = null, rad = 3) {
+  const C = rad / 2, g = new Map(), key = (i, j) => i * 100003 + j;
+  for (const p of parts) { const k = key(Math.floor(p.x / C), Math.floor(p.y / C)); g.set(k, (g.get(k) || 0) + p.w); }
+  const mass = (i, j) => { let m = 0; for (let a = -2; a <= 2; a++) for (let b = -2; b <= 2; b++) m += (g.get(key(i + a, j + b)) || 0) * Math.exp(-(a * a + b * b) / 4); return m; };
+  const done = new Set(); let best = -1, bi = 0, bj = 0; for (const p of parts) { const i = Math.floor(p.x / C), j = Math.floor(p.y / C), k = key(i, j); if (done.has(k)) continue; done.add(k); const m = mass(i, j); if (m > best) { best = m; bi = i; bj = j; } }
+  if (prev && mass(Math.floor(prev.x / C), Math.floor(prev.y / C)) > best * 0.85) return prev;
+  let W = 0, x = 0, y = 0; for (const p of parts) if (Math.hypot(p.x - (bi + 0.5) * C, p.y - (bj + 0.5) * C) < rad) { W += p.w; x += p.w * p.x; y += p.w * p.y; }
+  return W ? { x: x / W, y: y / W } : { x: (bi + 0.5) * C, y: (bj + 0.5) * C };
 }
 
 function resampleIfNeeded(parts) {
@@ -96,7 +117,7 @@ export function heatGrid(est, cell = 3) {
 
 // 탐색 안내: 거리·방위·핫/콜드
 export function guidance(est, me, prev = null) {
-  const target = est.center;
+  const target = est.target || est.center;
   const dist = Math.hypot(target.x - me.x, target.y - me.y);
   const brg = vecBearing(target.x - me.x, target.y - me.y);
   let trend = 'same';

@@ -64,6 +64,13 @@ public class SurfaceLinesTest {
         double a = rms(HILL, run(HILL, pose(1.5, 45), 0.02, 1)), b = rms(HILL, run(HILL, pose(1.5, 45), 0.02, 25)); System.out.println("rms 1 frame " + a + " → 25 frames " + b); assertTrue(b < a * 0.7 && b < 0.004);
     }
     static double rms(Sdf g, SurfaceLines.Lines l) { double s = 0; int n = 0; for (int i = 0; i < l.w.length; i++) if (mesh(l, i)) for (int k = 0; k < l.w[i].length; k += 3) { if (Math.abs(l.w[i][k]) > 0.8 || l.w[i][k + 2] > -0.9 || l.w[i][k + 2] < -2.3) continue; double e = g.at(l.w[i][k], l.w[i][k + 1], l.w[i][k + 2]); s += e * e; n++; } return Math.sqrt(s / n); }
+    @Test public void contoursFromFirstFrames() { // 2% 기운 그린: 2장만 봐도 줄이 여럿 나오고 기운 방향과 맞음 · 충분히 재면 임시 줄은 없어짐
+        Sdf g = (x, y, z) -> y + .02 * z - .01 * x; SurfaceLines.Lines[] out = new SurfaceLines.Lines[1]; real(g, 2, 5, out); int n = 0; double bad = 0, all = 0;
+        for (int i = 0; i < out[0].w.length; i++) { if (out[0].wd[i] != SurfaceLines.EARLY_W) continue; n++; float[] p = out[0].w[i]; int e = p.length - 3; double a = p[e] - p[0], b = p[e + 2] - p[2], L = Math.hypot(a, b); all += L; bad += Math.abs(a * .01 - b * .02) / Math.hypot(.01, .02); }
+        System.out.println("처음 2장 임시 등고선 " + n + "줄 · 간격 " + out[0].early * 100 + "cm · 방향 어긋남 " + Math.round(Math.toDegrees(Math.asin(bad / all))) + "°");
+        assertTrue("줄 수 " + n, n >= 3); assertTrue("방향 " + bad / all, bad / all < 0.35);
+        real(g, 60, 5, out); assertEquals(0, out[0].early, 0);
+    }
     @Test public void flatFloor() { // 평평한 바닥: 곧은 격자가 늘 깔리고 헛 등고선·능선은 없음 · 2% 기울면 나란한 등고선
         for (double slope : new double[]{0, 0.02}) {
             Sdf g = (x, y, z) -> y + slope * z; SurfaceLines.Lines l = run(g, pose(1.5, 45), 0.01, 12); int mesh = 0, other = 0; for (int i = 0; i < l.w.length; i++) if (mesh(l, i)) mesh++; else other++;

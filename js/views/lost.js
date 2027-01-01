@@ -2,9 +2,11 @@
 import { S, save, activeHole } from '../core/state.js';
 import { toLocal, fromLocal, distance, bearing, toRad } from '../core/geo.js';
 import { Sensors, onPos, onOrientation, sampleFix, vibrate, speak } from '../core/sensors.js';
-import { estimateLanding, addMark, markSearched, guidance, hapticInterval, relativeArrow } from '../physics/lostball.js';
+import { estimateLanding, addMark, markSearched, markSeen, bestSpot, guidance, hapticInterval, relativeArrow } from '../physics/lostball.js';
 import { conditionsEffect, clubType } from '../physics/flight.js';
-import { openCamera, BallDetector, GroundProjector, cameraPitchDeg, coverTransform } from '../core/camera.js';
+import { openCamera, BallDetector, groundView, coverTransform } from '../core/camera.js';
+import { rotationMatrix, focalPx, project, cameraAxis } from '../core/arproj.js';
+import { declination, loadDeclination } from '../core/wind.js';
 import { RULES } from '../core/rules.js';
 import { createMap, destroyMap, drawHole, ll, toLL, mapSheetPage, sheetHTML, sheetCover, bindSheet } from '../map.js';
 import { $, $$, esc, toast, sheet, DU, clubOptions, confBadge, mmss } from '../ui.js';
@@ -12,7 +14,8 @@ import { learnClub } from '../core/score.js';
 import { spin, circMean, circStd, dirName, wrap180 } from '../core/heading.js';
 
 // 지금 가리키는 방위: 자세 보정 + 떨림 필터 값 우선 (없으면 나침반 방위)
-const pointDeg = () => Sensors.point ?? Sensors.heading;
+//  나침반은 자북을 가리킴 → 지도의 북쪽(진북)으로 바꿔 씀 (우리나라 약 8~9° 차이 = 200m 공이면 30m)
+const pointDeg = () => { const d = Sensors.point ?? Sensors.heading; return d == null ? null : (d + declination() + 360) % 360; };
 // 북쪽이 위인 나침반 판 (10° 눈금 · 30° 긴 눈금 · 북동남서)
 function dialSvg() {
   let t = '';
@@ -25,7 +28,7 @@ function dialSvg() {
 }
 
 const SEARCH_MS = 3 * 60 * 1000;
-let el_, App_, unPos, unOri, map, layer, est = null, prevDist = null, buzzT = null, tickT = null, view = 'radar', markMode = false;
+let el_, App_, unPos, unOri, map, layer, est = null, prevDist = null, buzzT = null, tickT = null, markMode = false;
 let cam = null; // { stop, raf }
 let lostLog = (() => { try { return JSON.parse(localStorage.getItem('pinpoint.lostLog') || '[]'); } catch { return []; } })();
 
@@ -35,11 +38,18 @@ export default {
     const ps = App.pendingShot; // 골프 치기에서 새로 넘어온 샷이면 예전 찾기 기록 대신 새로
     if (S.lost && ps?.fromPlay && (S.lost.createdAt || 0) < ps.ts) { S.lost = null; save('lost'); }
     if (S.lost && (S.lost.roundId || null) !== (S.round?.id || null)) { S.lost = null; save('lost'); } // 다른(끝난) 라운드의 찾기는 버림
+    if (Sensors.pos) loadDeclination(Sensors.pos.lat, Sensors.pos.lon);
+    // 골프 치기에서 왔으면 친 자리·클럽·방향을 이미 앎 → 묻지 않고 바로 안내
+    if (!S.lost && ps?.fromPlay && ps.bearing != null && Date.now() - ps.ts < 10 * 60 * 1000) {
+      S.lost = { start: { lat: ps.lat, lon: ps.lon }, startAcc: ps.startAcc || 5, club: ps.club, carry: ps.carry, prior: ps.prior, bearing: ps.bearing, feel: 'normal', curve: 'straight', fromPlay: true, sigma: ps.pointed ? 5 : 8, marks: [], searched: [], createdAt: Date.now(), searchStartAt: null, hole: activeHole()?.n || null, roundId: S.round?.id || null };
+      save('lost'); App.pendingShot = null;
+    }
     S.lost ? searchUI() : setupUI();
   },
   unmount() { cleanup(); },
 };
 function cleanup() {
+  document.querySelector('.lost-cam')?.remove();
   unPos && unPos(); unOri && unOri(); unPos = unOri = null;
   clearTimeout(buzzT); clearInterval(tickT); stopCam(); destroyMap(map); map = null;
   mapSheetPage(false);
@@ -47,50 +57,45 @@ function cleanup() {
 
 // 학습된 방위 오차 배율 (발견 기록이 쌓일수록 실제 오차에 맞춰짐)
 function sigmaScale() {
-  const L = lostLog.slice(-20); if (L.length < 3) return 1;
+  const L = lostLog.filter(x => x.v === 2).slice(-20); if (L.length < 3) return 1; // v2: 나침반 북쪽을 바로잡은 뒤의 기록만
   const m = L.reduce((a, x) => a + x.z2, 0) / L.length; // 정규화 오차² 평균 (2D 기대값 2)
   return Math.max(0.7, Math.min(2, Math.sqrt(m / 2)));
 }
 
 // ---------- 1단계: 샷 정보 ----------
-function setupUI() {
+function setupUI(prev = null) { // prev: '방향 다시 정하기'면 친 자리·클럽은 그대로
   cleanup();
   const ps = App_.pendingShot && Date.now() - App_.pendingShot.ts < 10 * 60 * 1000 ? App_.pendingShot : null;
   const hole = activeHole();
   const draft = { start: ps ? { lat: ps.lat, lon: ps.lon } : null, startSrc: ps ? (ps.fromPlay ? '방금 친 자리 ✓' : ps.auto ? '스윙 감지 위치' : '샷 기록 위치') : null, club: ps?.club || (hole && hole.tee && Sensors.pos && distance(hole.tee, Sensors.pos) < 30 ? 'D' : '7i'), bearing: null, bSrc: null, feel: 'normal', curve: 'straight', fromPlay: !!ps?.fromPlay };
-  // 골프 치기에서 왔으면 방향도 미리 (가리켜 저장한 방향 > 조준 방향) → 바로 [공 찾으러 가기] 가능, 바꾸고 싶으면 가리키기
-  if (ps?.fromPlay && ps.bearing != null) { draft.bearing = ps.bearing; draft.bSrc = ps.pointed ? '가리킨 방향' : '조준한 방향 · 바꿔도 돼요'; }
+  if (prev) Object.assign(draft, { start: prev.start, startAcc: prev.startAcc, startSrc: '아까 친 자리', club: prev.club, carry: prev.carry, fromPlay: prev.fromPlay });
+  const clubName = () => S.bag.find(c => c.id === draft.club)?.name || draft.club;
   // 📱 지도는 늘 전체 화면 · 친 곳·방향·느낌 입력은 지도 위 아래 판 (티샷·코스 편집과 같은 부품)
   mapSheetPage(true);
-  el_.innerHTML = `<div class="mapwrap m-map"><div class="map" id="map"></div></div>` + sheetHTML(`<h2>🔍 공 찾기</h2>
-    <p class="sub">공에는 신호가 없어서, 떨어졌을 만한 곳을 좁혀서 안내해요. 가까이 가면 카메라로 풀 속을 비춰 찾아요.</p>
-    ${draft.fromPlay ? `<button class="btn primary block lost-go" id="go2">🔍 바로 찾으러 가기</button><p class="sub center">친 자리·클럽·방향은 방금 기록으로 채웠어요. 공이 간 쪽이 다르면 아래 2번에서 가리켜 주세요.</p>` : ''}
-    <div class="card"><div class="row"><b class="grow">1. 공을 친 곳</b><span id="startLbl" class="sub"></span></div>
-      <div class="grid2" style="margin-top:8px"><button class="btn" id="stHere">📍 여기서 쳤어요</button>${hole?.tee ? '<button class="btn" id="stTee">⛳ 티에서 쳤어요</button>' : '<span></span>'}</div>
-      <label class="f"><span>클럽</span><select id="club">${clubOptions(draft.club)}</select></label></div>
-    <div class="card"><div class="row"><b class="grow">2. 공이 사라진 방향</b><span id="brgLbl" class="sub"></span></div>
-      <p class="sub">휴대폰 윗부분을 공이 날아간 쪽으로 향하고 버튼을 눌러요. 지도에서 그쪽을 눌러도 돼요.</p>
-      <div class="cmp-wrap"><div class="cmp" aria-hidden="true">${dialSvg()}<div class="cmp-flag" id="cmpFlag" hidden><i>⛳</i></div>
-          <div class="cmp-needle" id="liveArrow"><svg viewBox="0 0 120 120"><path d="M60 10 L74 62 L60 54 L46 62 Z" class="nd"/><path d="M60 110 L70 64 L60 70 L50 64 Z" class="nt"/><circle cx="60" cy="60" r="6" class="nc"/></svg></div></div>
-        <div class="grow"><div class="cmp-deg" id="liveHead">—</div><div class="sub" id="liveWord">휴대폰 윗부분이 가리키는 방향</div><div class="cmp-warn" id="liveWarn"></div></div></div>
-      <button class="btn primary block" id="capDir" style="margin-top:8px">🧭 이 방향으로 날아갔어요</button>
-      <label class="f"><span>얼마나 잘 맞았나요?</span><div class="seg" id="feelSeg"><button data-v="short">덜 맞았어요</button><button data-v="normal" class="on">보통</button><button data-v="long">잘 맞았어요</button></div></label>
-      <label class="f"><span>공이 끝에 휘었나요?</span><div class="seg" id="curveSeg"><button data-v="left">왼쪽으로</button><button data-v="straight" class="on">안 휘었어요</button><button data-v="right">오른쪽으로</button></div></label>
-      <label class="f"><span>날아간 쪽을 잘 봤나요?</span><div class="seg" id="sureSeg"><button data-v="5">잘 봤어요</button><button data-v="8" class="on">대충 봤어요</button><button data-v="14">못 봤어요</button></div></label>
-    </div>
-    <button class="btn primary block" id="go" disabled>🔍 공 찾으러 가기</button>`, '입력 판 크게·작게');
-  let sigma = 8;
+  el_.innerHTML = `<div class="mapwrap m-map"><div class="map" id="map"></div></div>` + sheetHTML(`<h2>🔍 공이 어느 쪽으로 갔나요?</h2>
+    <div class="cmp-wrap"><div class="cmp" aria-hidden="true">${dialSvg()}<div class="cmp-flag" id="cmpFlag" hidden><i>⛳</i></div>
+        <div class="cmp-needle" id="liveArrow"><svg viewBox="0 0 120 120"><path d="M60 10 L74 62 L60 54 L46 62 Z" class="nd"/><path d="M60 110 L70 64 L60 70 L50 64 Z" class="nt"/><circle cx="60" cy="60" r="6" class="nc"/></svg></div></div>
+      <div class="grow"><b>폰 윗부분을 공이 간 쪽으로 향해요</b><div class="sub" id="liveWord"></div><div class="cmp-warn" id="liveWarn"></div></div></div>
+    <button class="btn primary block lost-go" id="capDir">🧭 이쪽으로 갔어요</button>
+    <button class="btn primary block lost-go" id="go" hidden>🔍 지도에서 고른 쪽으로 찾기</button>
+    <details class="lost-more"><summary><span id="startLbl"></span> · 바꾸기</summary>
+      <div class="card"><b>1. 공을 친 곳</b>
+        <div class="grid2" style="margin-top:8px"><button class="btn" id="stHere">📍 지금 있는 곳</button>${hole?.tee ? '<button class="btn" id="stTee">⛳ 티</button>' : '<span></span>'}</div>
+        <label class="f"><span>클럽</span><select id="club">${clubOptions(draft.club)}</select></label>
+        <label class="f"><span>얼마나 잘 맞았나요?</span><div class="seg" id="feelSeg"><button data-v="short">덜 맞음</button><button data-v="normal" class="on">보통</button><button data-v="long">잘 맞음</button></div></label>
+        <label class="f"><span>공이 끝에 휘었나요?</span><div class="seg" id="curveSeg"><button data-v="left">왼쪽으로</button><button data-v="straight" class="on">안 휨</button><button data-v="right">오른쪽으로</button></div></label>
+        <label class="f"><span>날아간 쪽을 잘 봤나요?</span><div class="seg" id="sureSeg"><button data-v="5">잘 봤어요</button><button data-v="8">대충</button><button data-v="14">못 봤어요</button></div></label></div></details>`, '입력 판 크게·작게');
   const upd = () => {
-    $('#startLbl').textContent = draft.start ? `${draft.startSrc}` : '아직 안 정했어요';
-    $('#brgLbl').textContent = draft.bearing != null ? `${Math.round(draft.bearing)}° ${dirName(draft.bearing)} (${draft.bSrc})` : '아직 안 정했어요';
-    $('#go').disabled = !(draft.start && draft.bearing != null);
-    if ($('#go2')) $('#go2').disabled = $('#go').disabled;
+    $('#startLbl').textContent = `${draft.startSrc || '지금 있는 곳에서 친 공'} · ${clubName()}`;
+    $('#go').hidden = draft.bSrc !== '지도';
     drawSetupMap();
   };
   map = createMap($('#map'), { center: ll(draft.start || Sensors.pos || hole?.tee || { lat: 37.5, lon: 127 }), zoom: 17, full: false });
   bindSheet(map);
   if (map) setTimeout(() => { if (!map) return; map.invalidateSize(); map.panBy([0, sheetCover() / 2], { animate: false }); }, 150); // 시작 점이 판 위 보이는 칸 가운데
-  if (map) { drawHole(map, hole); layer = L.layerGroup().addTo(map); map.on('click', e => { if (!draft.start) return toast('먼저 1번에서 공을 친 곳을 정해 주세요'); draft.bearing = bearing(draft.start, { lat: e.latlng.lat, lon: e.latlng.lng }); draft.bSrc = '지도'; upd(); }); }
+  if (map) { drawHole(map, hole); layer = L.layerGroup().addTo(map); map.on('click', e => { if (!useHere()) return toast('위치를 찾는 중이에요 · 잠깐만 기다려 주세요'); draft.bearing = bearing(draft.start, { lat: e.latlng.lat, lon: e.latlng.lng }); draft.bSrc = '지도'; upd(); }); }
+  // 친 자리를 안 정했으면 지금 서 있는 곳
+  const useHere = () => { if (!draft.start && Sensors.pos) { draft.start = { lat: Sensors.pos.lat, lon: Sensors.pos.lon }; draft.startAcc = Sensors.pos.acc; draft.startSrc = '지금 있는 곳'; } return !!draft.start; };
   // 나침반 판의 깃발 표시 (샷 위치 → 오늘 핀/그린)
   const flagBrg = () => { const o = draft.start || Sensors.pos, f = hole?.pin || hole?.green; return o && f && distance(o, f) > 5 ? bearing(o, f) : null; };
   function placeFlag() { const fb = flagBrg(), el = $('#cmpFlag'); if (!el) return; el.hidden = fb == null; if (fb != null) el.style.transform = `rotate(${fb}deg)`; }
@@ -113,78 +118,80 @@ function setupUI() {
       map.fitBounds(L.latLngBounds([ll(draft.start), ll(end)]), { paddingTopLeft: [30, 40], paddingBottomRight: [30, 30 + sheetCover()] });
     }
   }
-  $('#stHere').onclick = async () => { toast('위치 측정 중…'); const f = await sampleFix(2000); if (!f) return toast('위치를 얻지 못했습니다'); draft.start = { lat: f.lat, lon: f.lon }; draft.startSrc = `현재 위치 ±${Math.round(f.acc)}m`; upd(); };
-  $('#stTee') && ($('#stTee').onclick = () => { draft.start = { ...hole.tee }; draft.startSrc = `${hole.n}번 홀 티`; upd(); });
-  $('#club').onchange = e => { draft.club = e.target.value; upd(); };
+  $('#stHere').onclick = async () => { toast('위치 측정 중…'); const f = await sampleFix(2000); if (!f) return toast('위치를 얻지 못했습니다'); draft.start = { lat: f.lat, lon: f.lon }; draft.startAcc = f.acc; draft.carry = null; draft.startSrc = '지금 있는 곳'; upd(); };
+  $('#stTee') && ($('#stTee').onclick = () => { draft.start = { ...hole.tee }; draft.startAcc = 2; draft.carry = null; draft.startSrc = `${hole.n}번 홀 티`; upd(); });
+  $('#club').onchange = e => { draft.club = e.target.value; draft.carry = null; upd(); };
   $('#capDir').onclick = async () => {
     if (pointDeg() == null) return toast('나침반을 사용할 수 없습니다 — 지도에서 방향을 탭하세요');
-    if (!draft.start) return toast('먼저 1번에서 공을 친 곳을 정해 주세요');
+    if (!useHere()) return toast('위치를 찾는 중이에요 · 잠깐만 기다려 주세요');
+    await loadDeclination(draft.start.lat, draft.start.lon);
     toast('🧭 1초만 그대로 들고 있어요…', 1200);
     const hs = []; const un = onOrientation(() => { const d = pointDeg(); if (d != null) hs.push(d); });
     await new Promise(r => setTimeout(r, 1000)); un();
     if (!hs.length) hs.push(pointDeg());
     const sd = circStd(hs);
     if (sd > 6) return toast(`흔들려서 다시 재야 해요 (±${sd.toFixed(0)}°) · 멈춘 채로 다시 눌러 주세요`, 3500);
-    draft.bearing = circMean(hs); draft.bSrc = `나침반 ±${Math.max(1, sd).toFixed(0)}°`; vibrate(50); upd();
+    if (!$('#capDir')) return; // 그사이 다른 화면으로 감
+    draft.bearing = circMean(hs); draft.bSrc = '나침반'; draft.sigma = Math.hypot(6, sd, Sensors.compassAcc > 0 ? Sensors.compassAcc / 2 : 0); vibrate(50); go();
   };
   const seg = (id, fn) => $$(`#${id} button`).forEach(b => b.onclick = () => { $$(`#${id} button`).forEach(x => x.classList.toggle('on', x === b)); fn(b.dataset.v); });
-  seg('feelSeg', v => draft.feel = v); seg('curveSeg', v => draft.curve = v); seg('sureSeg', v => sigma = +v);
+  seg('feelSeg', v => draft.feel = v); seg('curveSeg', v => draft.curve = v); seg('sureSeg', v => draft.seen = +v);
   let lastTxt = 0;
   unOri = onOrientation(s => {
     const deg = pointDeg(), a = $('#liveArrow'); if (!a) return;
     if (deg == null) { $('#liveWarn').textContent = '나침반을 쓸 수 없어요 · 아래 지도에서 방향을 눌러 주세요'; return; }
     spin(a, deg); liveMap(deg);
     if (Date.now() - lastTxt < 80) return; lastTxt = Date.now(); // 글자는 초당 12번이면 충분
-    $('#liveHead').innerHTML = `${deg.toFixed(1)}<small>°</small> <b>${dirName(deg)}</b>`;
     const fb = flagBrg(), off = fb == null ? null : wrap180(deg - fb);
-    $('#liveWord').textContent = off == null ? '휴대폰 윗부분이 가리키는 방향' : Math.abs(off) < 1 ? '깃발 쪽을 똑바로 가리켜요' : `깃발에서 ${off > 0 ? '오른쪽' : '왼쪽'}으로 ${Math.abs(off).toFixed(1)}°`;
+    $('#liveWord').textContent = off == null ? `지금 ${dirName(deg)}쪽` : Math.abs(off) < 3 ? '지금 깃발 쪽' : `지금 깃발보다 ${off > 0 ? '오른쪽' : '왼쪽'} ${Math.round(Math.abs(off))}°`;
     $('#liveWarn').textContent = s.compassAcc > 20 ? '🧲 나침반이 부정확해요 · 휴대폰을 8자로 몇 번 흔들어 주세요' : s.pointJitter > 4 && s.pointSpeed < 60 ? '✋ 손이 흔들려요 · 잠깐 멈춰 주세요' : ''; // 일부러 돌리는 중이면 경고 안 함
   });
-  $('#go2')?.addEventListener('click', () => $('#go').click());
-  $('#go').onclick = () => {
-    S.lost = { ...draft, sigma, marks: [], searched: [], createdAt: Date.now(), searchStartAt: null, hole: hole?.n || null, roundId: S.round?.id || null };
+  const go = () => {
+    S.lost = { ...draft, sigma: Math.max(draft.sigma || 6, draft.seen || 0), marks: [], searched: [], createdAt: Date.now(), searchStartAt: prev?.searchStartAt || null, hole: hole?.n || null, roundId: S.round?.id || null };
     save('lost'); App_.pendingShot = null;
     searchUI();
   };
+  $('#go').onclick = go;
   upd();
 }
 
-function computeEst() {
+// guess = true: 찾는 동안 알게 된 것(카메라·친구·찾아본 곳)을 뺀 처음 예측 → 예측이 얼마나 맞았는지 배울 때
+function computeEst(guess = false) {
   const L0 = S.lost, o = L0.start;
   const ct = S.bag.find(c => c.id === L0.club) || { carry: 150, sdDist: 0.08 };
   const type = clubType(L0.club) || { roll: 0.04 };
   const hole = activeHole();
-  let drift = 0;
+  let drift = 0, carry = L0.carry || ct.carry;
   const w = App_.weather;
-  if (w && w.windSpeed) { try { drift = conditionsEffect(L0.club, ct.carry, { windSpeed: w.windSpeed, windFromDeg: w.windFrom, shotBearing: L0.bearing, rho: w.rho }).lateral; } catch {} }
+  if (w && w.windSpeed) { try { const c = conditionsEffect(L0.club, ct.carry, { windSpeed: w.windSpeed, windFromDeg: w.windFrom, shotBearing: L0.bearing, rho: w.rho }), k = carry / ct.carry; if (c.carry > 0) { drift = c.lateral * k; carry *= c.ratio; } } catch {} } // 바람: 옆으로 밀림 + 앞뒤로 늘고 줄어듦
   const hazards = (hole?.hazards || []).map(z => ({ ...toLocal(o, z), r: z.r, type: z.type }));
   let e = estimateLanding({
-    start: { x: 0, y: 0 }, bearing: L0.bearing, sigmaBearing: L0.sigma * sigmaScale(),
-    club: { carry: ct.carry, sdDist: ct.sdDist ?? 0.08, roll: type.roll }, distFeel: L0.feel, curve: L0.curve, drift, hazards,
+    start: { x: 0, y: 0 }, startSd: (L0.startAcc || 4) / 1.5, bearing: L0.bearing, sigmaBearing: L0.sigma * sigmaScale(), prior: L0.prior && !guess ? { ...toLocal(o, L0.prior), sd: L0.prior.sd } : null,
+    club: { carry, sdDist: ct.sdDist ?? 0.08, roll: type.roll }, distFeel: L0.feel, curve: L0.curve, drift, hazards,
   });
+  if (guess) return e;
   for (const m of L0.marks) e = addMark(e, { ...toLocal(o, m), sigma: m.sigma });
   for (const s of L0.searched) e = markSearched(e, toLocal(o, s), s.r);
+  if (L0.seen) e = markSeen(e, L0.seen);
+  e.target = bestSpot(e.parts, est?.key === L0.createdAt ? est.target : null); e.key = L0.createdAt;
   return e;
 }
 
-// ---------- 2단계: 레이더 길안내 ----------
+// ---------- 2단계: 길안내 (화살표 하나 · 큰 버튼 하나) ----------
 function searchUI() {
   cleanup();
-  est = computeEst(); prevDist = null;
+  est = computeEst(); prevDist = null; update._prompted = false;
   const L0 = S.lost;
-  // 📱 지도는 늘 뒤에 전체 화면 · '방향 보기'(레이더)·안내·버튼은 지도 위 아래 판
   mapSheetPage(true);
-  el_.innerHTML = `<div class="mapwrap m-map" id="mapBox"><div class="map" id="map"></div></div>` + sheetHTML(`<div class="row" style="margin-bottom:8px"><h2 class="grow" style="margin:0">📡 공 찾는 중</h2>${confBadge(est.confidence)}</div>
-    <div class="seg" id="viewSeg"><button data-v="radar" class="${view === 'radar' ? 'on' : ''}">🧭 방향 보기</button><button data-v="map" class="${view === 'map' ? 'on' : ''}">지도</button></div>
-    <div id="radarBox" style="margin-top:10px;${view === 'radar' ? '' : 'display:none'}"><div class="radar"><canvas id="radar" width="600" height="600"></canvas></div></div>
-    <div class="card" id="guide"></div>
-    <div class="grid2" style="margin-top:8px"><button class="btn primary" id="bFound">✅ 찾았어요!</button><button class="btn danger" id="bLost">😢 못 찾았어요</button></div>
-    <div class="card tight"><div class="row"><span class="sub grow">찾는 시간 (3분 안에 찾아야 해요)</span><b id="tLeft">3:00</b></div><div class="timebar" id="tbar"><i style="width:0%"></i></div>
-      <div class="row" style="margin-top:8px"><button class="btn small" id="tStart">⏱ 시작</button><span class="sub grow">찾을 곳에 들어가면 저절로 시작해요</span></div></div>
-    <div class="grid2"><button class="btn" id="bCam">📷 카메라로 찾기</button><button class="btn" id="bSearched">🙅 여기는 없어요</button>
-      <button class="btn" id="bMark">👥 친구가 본 곳</button><button class="btn" id="bRedo">↺ 처음부터</button></div>
-    <p class="sub">${S.settings.detail ? `반경 80% 탐색원 ${DU(est.r80)} · 파티클 ${est.parts.length}개 · 방위 오차 σ ${(L0.sigma * sigmaScale()).toFixed(1)}° ${lostLog.length >= 3 ? `(발견 기록 ${lostLog.length}건으로 보정)` : ''}` : `찾을 범위: 반지름 약 ${DU(est.r80)}${lostLog.length >= 3 ? ` · 지난 ${lostLog.length}번 찾은 기록으로 맞췄어요` : ''}`}</p>`, '찾기 판 크게·작게');
-  $$('#viewSeg button').forEach(b => b.onclick = () => { view = b.dataset.v; $$('#viewSeg button').forEach(x => x.classList.toggle('on', x === b)); $('#radarBox').style.display = view === 'radar' ? '' : 'none'; if (view === 'map' && $('#mSheet')?.classList.contains('tall')) $('#mGrip')?.click(); if (view === 'map') { setTimeout(() => map?.invalidateSize(), 30); drawSearchMap(true); } });
+  el_.innerHTML = `<div class="mapwrap m-map" id="mapBox"><div class="map" id="map"></div></div>` + sheetHTML(`<div id="guide"></div>
+    <button class="btn primary block lost-go" id="bCam">📷 카메라로 찾기</button>
+    <button class="btn block" id="bFound">✅ 찾았어요</button>
+    <p class="sub center" id="tLeft"></p>
+    <details class="lost-more" id="lMore"><summary>더 보기</summary>
+      <div class="grid2"><button class="btn" id="bLost">😢 못 찾았어요</button><button class="btn" id="bRedo">🧭 방향 다시 정하기</button>
+        <button class="btn" id="bSearched">🙅 여기는 없어요</button><button class="btn" id="bMark">👥 친구가 본 곳</button><button class="btn" id="bRadar">📡 레이더로 보기</button><button class="btn" id="tStart">⏱ 3분 시계 시작</button></div>
+      <div class="radar" id="radarBox" style="margin-top:10px" hidden><canvas id="radar" width="600" height="600"></canvas></div>
+      <p class="sub center"><span id="lInfo"></span> <b id="gTrend"></b></p></details>`, '찾기 판 크게·작게');
   map = createMap($('#map'), { center: ll(L0.start), zoom: 18, full: false });
   bindSheet(map);
   if (map) {
@@ -195,7 +202,6 @@ function searchUI() {
       $('#bMark').classList.remove('on'); toast('친구가 본 곳을 넣었어요 · 찾을 곳을 좁혔어요'); est = computeEst(); update(true);
     });
   }
-  $('#tStart').onclick = startTimer;
   $('#bCam').onclick = cameraUI;
   $('#bSearched').onclick = () => {
     if (!Sensors.pos) return toast('위치를 확인 중입니다');
@@ -206,67 +212,81 @@ function searchUI() {
     sheet({
       title: '👥 친구가 본 곳', body: '<p class="sub">친구가 공이 떨어지는 걸 봤다면 그곳을 알려 주세요. 찾을 곳이 좁아져요.</p>',
       actions: [
-        { label: '지도에서 누르기', onClick: () => { markMode = true; view = 'map'; $('#viewSeg button[data-v=map]').click(); $('#bMark').classList.add('on'); toast('친구가 본 곳을 지도에서 눌러 주세요'); } },
+        { label: '지도에서 누르기', onClick: () => { markMode = true; if ($('#mSheet')?.classList.contains('tall')) $('#mGrip')?.click(); $('#bMark').classList.add('on'); toast('친구가 본 곳을 지도에서 눌러 주세요'); } },
         { label: '지금 내가 선 곳 근처', kind: 'primary', onClick: () => { if (!Sensors.pos) return; S.lost.marks.push({ lat: Sensors.pos.lat, lon: Sensors.pos.lon, sigma: 10 }); save('lost'); est = computeEst(); update(true); toast('반영했습니다'); } },
       ],
     });
   };
-  $('#bRedo').onclick = () => { S.lost = null; save('lost'); setupUI(); };
+  $('#bRedo').onclick = () => { const o = S.lost; S.lost = null; save('lost'); setupUI(o); };
+  $('#bRadar').onclick = e => { const b = $('#radarBox'); b.hidden = !b.hidden; e.currentTarget.classList.toggle('on', !b.hidden); drawRadar(); };
+  $('#tStart').onclick = () => startTimer(); $('#tStart').hidden = !!L0.searchStartAt;
   $('#bFound').onclick = found;
   $('#bLost').onclick = notFound;
   unPos = onPos(() => update());
   unOri = onOrientation(() => { drawRadar(); const gd = update._gd, a = $('#gArrow'); if (gd && a) spin(a, relativeArrow(gd.bearing, pointDeg())); }); // 휴대폰을 돌리면 화살표도 바로
   tickT = setInterval(tick, 500);
-  update(true); buzzLoop();
+  tick(); update(true); buzzLoop();
 }
 
 function meLocal() { return Sensors.pos ? toLocal(S.lost.start, Sensors.pos) : null; }
 
 function update(redrawMap = false) {
   const me = meLocal(), g = $('#guide'); if (!g) return;
-  if (!me) { g.innerHTML = '<b>위치 확인 중…</b>'; drawRadar(); return; }
+  if (Sensors.pos) loadDeclination(Sensors.pos.lat, Sensors.pos.lon);
+  if (!me) { g.innerHTML = '<b>📍 내 위치를 찾는 중…</b>'; return; }
   const gd = guidance(est, me, prevDist);
   if (prevDist == null || Math.abs(gd.dist - prevDist) > 0.7) prevDist = gd.dist;
   update._gd = gd;
-  const hd = pointDeg(), rel = relativeArrow(gd.bearing, hd);
-  const trendTxt = { closer: '🔥 가까워짐', farther: '🧊 멀어짐', same: '' }[gd.trend];
-  if (!$('#gArrow', g)) g.innerHTML = `<div class="row"><div class="arrow-big" id="gArrow">⬆</div>
-    <div class="grow"><div class="sub" id="gSub"></div><div class="big" id="gDist"></div><div><b id="gTrend"></b></div></div></div><p id="gNear" style="margin:8px 0 0" hidden><b>가까워요!</b> 📷 카메라로 풀 속을 비춰 보세요.</p>`;
-  spin($('#gArrow', g), rel);
-  $('#gSub', g).textContent = `공이 있을 만한 곳까지${hd == null ? ` (${dirName(gd.bearing)}쪽)` : ''}`;
-  $('#gDist', g).innerHTML = DU(gd.dist).replace(/(m|yd)$/, '<small>$1</small>'); $('#gTrend', g).textContent = trendTxt; $('#gNear', g).hidden = !gd.nearDetect;
+  const hd = pointDeg();
+  if (!$('#gArrow', g)) g.innerHTML = '<div class="row"><div class="arrow-big" id="gArrow">⬆</div><div class="grow"><div class="big" id="gDist"></div><div id="gSub"></div></div></div>';
+  spin($('#gArrow', g), relativeArrow(gd.bearing, hd));
+  const near = gd.dist < Math.max(4, (Sensors.pos.acc || 4)); // 위치 오차보다 가까우면 숫자는 뜻이 없음
+  $('#gDist', g).innerHTML = near ? '이 근처예요' : DU(gd.dist).replace(/(m|yd)$/, '<small>$1</small>');
+  $('#gSub', g).textContent = gd.nearDetect ? '📷 카메라로 비춰 보세요' : hd == null ? `${dirName(gd.bearing)}쪽으로 가요` : '화살표 쪽으로 가요';
   if (gd.inZone && !S.lost.searchStartAt) startTimer(true);
-  if (gd.nearDetect && !update._prompted) { update._prompted = true; vibrate([100, 60, 100]); speak('가까워요. 카메라로 풀 속을 비춰 보세요'); }
-  drawRadar();
-  if (redrawMap || view === 'map') drawSearchMap(redrawMap);
+  if (gd.nearDetect && !update._prompted) { update._prompted = true; vibrate([100, 60, 100]); speak('가까워요. 카메라로 비춰 보세요'); }
+  const tr = $('#gTrend'); if (tr && gd.trend !== 'same') tr.textContent = { closer: '🔥 가까워지고 있어요', farther: '🧊 멀어지고 있어요' }[gd.trend] || '';
+  const inf = $('#lInfo'); if (inf) inf.innerHTML = `${confBadge(est.confidence)} 찾을 범위 반지름 약 ${DU(est.r80)}`;
+  drawRadar(); drawSearchMap(redrawMap);
 }
 
 function startTimer(auto) {
   if (S.lost.searchStartAt) return;
-  S.lost.searchStartAt = Date.now(); save('lost');
-  toast(auto === true ? '찾을 곳에 왔어요 · 3분 시계 시작' : '3분 시계 시작');
+  S.lost.searchStartAt = Date.now(); save('lost'); if ($('#tStart')) $('#tStart').hidden = true;
+  tick();
 }
 function tick() {
-  const t = S.lost?.searchStartAt; const bar = $('#tbar'); if (!bar) return;
-  if (!t) return;
-  const el = Date.now() - t, left = SEARCH_MS - el;
-  $('#tLeft').textContent = left > 0 ? mmss(left) : '시간 초과';
-  bar.firstElementChild.style.width = Math.min(100, el / SEARCH_MS * 100) + '%';
-  bar.classList.toggle('late', left < 30000);
-  if (left <= 0 && !tick._done) { tick._done = true; vibrate([300, 150, 300]); speak('3분이 지났어요'); toast('3분이 지났어요 · [😢 못 찾았어요]를 눌러 이어서 쳐요', 4000); }
+  const t = S.lost?.searchStartAt, el = $('#tLeft'); if (!el) return;
+  el.hidden = !t; if (!t) return;
+  const left = SEARCH_MS - (Date.now() - t);
+  el.textContent = left > 0 ? `규칙상 찾는 시간 ${mmss(left)} 남음` : '3분이 지났어요 · [더 보기 → 못 찾았어요]';
+  if (left <= 0 && tick._done !== t) { tick._done = t; vibrate([300, 150, 300]); speak('3분이 지났어요'); document.querySelector('.lost-more')?.setAttribute('open', ''); }
 }
 function buzzLoop() {
   clearTimeout(buzzT);
   const me = meLocal();
-  if (me && est) { const d = Math.hypot(est.center.x - me.x, est.center.y - me.y); if (d < 60) vibrate(35); buzzT = setTimeout(buzzLoop, hapticInterval(d)); }
+  if (me && est) { const d = Math.hypot(est.target.x - me.x, est.target.y - me.y); if (d < 60) vibrate(35); buzzT = setTimeout(buzzLoop, hapticInterval(d)); }
   else buzzT = setTimeout(buzzLoop, 1500);
 }
 
+function drawSearchMap(fit) {
+  if (!map || !layer) return; layer.clearLayers();
+  const o = S.lost.start;
+  L.circleMarker(ll(o), { radius: 6, color: '#fff', fillColor: '#ffe27a', fillOpacity: 1 }).addTo(layer);
+  for (let i = 0; i < est.parts.length; i += 6) { const p = est.parts[i]; L.circleMarker(ll(toLL(o, p)), { radius: 2, weight: 0, fillColor: '#ffc850', fillOpacity: 0.55, interactive: false }).addTo(layer); }
+  L.polygon(est.ellipse.map(p => ll(toLL(o, p))), { color: '#ffc850', weight: 2, dashArray: '6 6', fillOpacity: 0.08 }).addTo(layer);
+  L.circleMarker(ll(toLL(o, est.target)), { radius: 10, color: '#fff', weight: 3, fillOpacity: 0 }).addTo(layer);
+  for (const s of S.lost.searched) L.circle(ll(s), { radius: s.r, color: '#fff', weight: 1, fillOpacity: 0.15 }).addTo(layer);
+  for (const m of S.lost.marks) if (!m.cam) L.circleMarker(ll(m), { radius: 5, color: '#2b7bff', fillOpacity: 1 }).bindTooltip('동반자 마킹').addTo(layer);
+  if (fit) map.fitBounds(L.latLngBounds([ll(o), ...est.ellipse.map(p => ll(toLL(o, p)))]), { paddingTopLeft: [30, 40], paddingBottomRight: [30, 30 + sheetCover()] }); // 찾을 곳이 판 위 보이는 칸에
+}
+
+// 📡 레이더 (더 보기 → 레이더로 보기)
 function drawRadar() {
-  const cv = $('#radar'); if (!cv || !est) return;
+  const cv = $('#radar'); if (!cv || !est || $('#radarBox').hidden) return;
   const ctx = cv.getContext('2d'), W = cv.width, C = W / 2;
   const me = meLocal() || { x: 0, y: 0 };
-  const dc = Math.hypot(est.center.x - me.x, est.center.y - me.y);
+  const dc = Math.hypot(est.target.x - me.x, est.target.y - me.y);
   const range = Math.max(30, dc + est.r80 * 1.6); const sc = (C - 20) / range;
   const hd = pointDeg(), rot = hd != null ? -toRad(hd) : 0; // 헤드업 (자세 보정 + 떨림 필터 방위)
   const P = (x, y) => { const dx = (x - me.x) * sc, dy = (y - me.y) * sc; return [C + dx * Math.cos(rot) - dy * Math.sin(rot), C - (dx * Math.sin(rot) + dy * Math.cos(rot))]; };
@@ -282,7 +302,7 @@ function drawRadar() {
   ctx.strokeStyle = '#ffc850'; ctx.setLineDash([8, 8]); ctx.lineWidth = 3; ctx.beginPath();
   est.ellipse.forEach((p, i) => { const [x, y] = P(p.x, p.y); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); ctx.setLineDash([]);
   for (const s of S.lost.searched) { const q = toLocal(S.lost.start, s); const [x, y] = P(q.x, q.y); ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.beginPath(); ctx.arc(x, y, s.r * sc, 0, 7); ctx.stroke(); }
-  const [tx, ty] = P(est.center.x, est.center.y);
+  const [tx, ty] = P(est.target.x, est.target.y);
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(tx - 12, ty - 12); ctx.lineTo(tx + 12, ty + 12); ctx.moveTo(tx + 12, ty - 12); ctx.lineTo(tx - 12, ty + 12); ctx.stroke();
   const [sx, sy] = P(0, 0); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(sx, sy, 7, 0, 7); ctx.fill();
   // 나
@@ -291,56 +311,70 @@ function drawRadar() {
   ctx.fillStyle = '#e84c3d'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('N', C - (C - 34) * Math.sin(rot), C - (C - 34) * Math.cos(rot) + 9); ctx.textAlign = 'left';
 }
 
-function drawSearchMap(fit) {
-  if (!map || !layer) return; layer.clearLayers();
-  const o = S.lost.start;
-  L.circleMarker(ll(o), { radius: 6, color: '#fff', fillColor: '#ffe27a', fillOpacity: 1 }).addTo(layer);
-  for (let i = 0; i < est.parts.length; i += 6) { const p = est.parts[i]; L.circleMarker(ll(toLL(o, p)), { radius: 2, weight: 0, fillColor: '#ffc850', fillOpacity: 0.55, interactive: false }).addTo(layer); }
-  L.polygon(est.ellipse.map(p => ll(toLL(o, p))), { color: '#ffc850', weight: 2, dashArray: '6 6', fillOpacity: 0.08 }).addTo(layer);
-  L.circleMarker(ll(toLL(o, est.center)), { radius: 8, color: '#fff', weight: 3, fillOpacity: 0 }).addTo(layer);
-  for (const s of S.lost.searched) L.circle(ll(s), { radius: s.r, color: '#fff', weight: 1, fillOpacity: 0.15 }).addTo(layer);
-  for (const m of S.lost.marks) L.circleMarker(ll(m), { radius: 5, color: '#2b7bff', fillOpacity: 1 }).bindTooltip('동반자 마킹').addTo(layer);
-  if (fit) map.fitBounds(L.latLngBounds([ll(o), ...est.ellipse.map(p => ll(toLL(o, p)))]), { paddingTopLeft: [30, 40], paddingBottomRight: [30, 30 + sheetCover()] }); // 찾을 곳이 판 위 보이는 칸에
-}
-
-// ---------- 3단계: 근접 카메라 탐지 ----------
+// ---------- 3단계: 카메라로 찾기 ----------
+//  비추기만 하면 됨: 공이 보이면 동그라미 + 거리 · 안 보이면 어느 쪽으로 갈지 · 비춘 곳은 저절로 '찾아본 곳'으로 기록 → 안내가 안 본 쪽으로 바뀜
 async function cameraUI() {
   const box = document.createElement('div');
-  box.style.cssText = 'position:fixed;inset:0;z-index:55;background:#000';
-  box.innerHTML = `<div class="cam" style="height:100%;border-radius:0"><video autoplay playsinline muted></video><canvas></canvas>
-    <div class="hud top"><b>카메라 탐지</b> <span class="sub">휴대폰을 가슴 높이로 들고 천천히 좌우로 훑으세요. 흰 공 후보를 원으로 표시합니다.</span><div id="camStat" class="mid" style="margin-top:4px">탐색 중…</div></div>
-    <div class="hud bottom"><div class="grid2"><button class="btn" id="camClose">닫기</button><button class="btn primary" id="camFound">✅ 찾았다</button></div></div></div>`;
+  box.className = 'lost-cam'; box.style.cssText = 'position:fixed;inset:0;z-index:55;background:#000';
+  box.innerHTML = `<div class="cam gar-full" style="height:100%;border-radius:0"><video autoplay playsinline muted></video><canvas></canvas>
+    <div class="hud top lost-say" id="camStat">카메라를 여는 중…</div>
+    <div class="hud bottom"><div class="grid2"><button class="btn" id="camClose">닫기</button><button class="btn primary" id="camFound">✅ 찾았어요</button></div></div></div>`;
   document.body.appendChild(box);
-  const video = $('video', box), cv = $('canvas', box), ctx = cv.getContext('2d');
-  const close = () => { stopCam(); box.remove(); };
+  const video = $('video', box), cv = $('canvas', box), ctx = cv.getContext('2d'), say = t => { const e = $('#camStat', box); if (e && e.textContent !== t) e.textContent = t; };
+  const L0 = S.lost; L0.seen ||= {};
+  const close = () => { stopCam(); box.remove(); if (S.lost === L0) { save('lost'); est = computeEst(); update(true); } };
   $('#camClose', box).onclick = close;
   $('#camFound', box).onclick = () => { close(); found(); };
+  let hits = [], tap = [];
+  cv.onclick = e => { const b = cv.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top, h = tap.find(t => Math.hypot(t.x - x, t.y - y) < t.r + 24); if (!h) return; cam?.det.track.reject(h.t); hits = []; L0.marks = L0.marks.filter(m => !m.cam); toast('알겠어요 · 그건 빼고 찾을게요', 1500); };
   try {
     const stop = await openCamera(video);
-    const det = new BallDetector({ width: 320 });
-    const proj = new GroundProjector({ height: S.settings.phoneHeight, vfovDeg: S.settings.cameraVFov });
-    let lastHit = 0;
-    cam = { stop, t: null };
+    if (!box.isConnected) return stop();
+    const det = new BallDetector(), mine = cam = { stop, t: null, det, off: close };
+    let told = 0, seenAt = 0, estAt = Date.now();
     const loop = () => {
-      if (!cam) return;
-      const pitch = cameraPitchDeg(); proj.pitchDeg = pitch != null && pitch > 3 ? pitch : 30;
-      const hits = det.detect(video, proj);
-      cv.width = cv.clientWidth * devicePixelRatio; cv.height = cv.clientHeight * devicePixelRatio;
-      const T = coverTransform(video, cv); const k = devicePixelRatio;
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      for (const h of hits) {
-        const x = (T.ox + h.x * T.s) * k, y = (T.oy + h.y * T.s) * k, r = Math.max(18, h.r * T.s * k);
-        ctx.strokeStyle = '#ffe27a'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(x, y, r + 10, 0, 7); ctx.stroke();
-        ctx.fillStyle = '#ffe27a'; ctx.font = `bold ${16 * k}px sans-serif`; ctx.fillText(h.dist ? `공? ${h.dist.toFixed(1)}m` : '공?', x + r + 14, y);
+      if (cam !== mine) return;
+      const t0 = performance.now(), so = (screen.orientation && screen.orientation.angle) || 0, k = devicePixelRatio || 1, T = coverTransform(video, cv);
+      const R = Sensors.alphaAbs != null && Sensors.beta != null ? rotationMatrix(Sensors.alphaAbs - declination(), Sensors.beta, Sensors.gamma) : Sensors.beta != null ? rotationMatrix(0, Sensors.beta, Sensors.gamma) : rotationMatrix(0, 55, 0); // 방향 센서가 없으면 살짝 숙여 든 것으로
+      const view = { R, f: focalPx(S.settings.cameraVFov || 63, T.vh), eye: S.settings.phoneHeight || 1.45, screenAngle: so }, me = meLocal(), acc = Sensors.pos?.acc || 8;
+      hits = det.detect(video, view);
+      const W = Math.round(cv.clientWidth * k), H = Math.round(cv.clientHeight * k); if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+      ctx.setTransform(k, 0, 0, k, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+      const top = hits[0]; tap = [];
+      for (const h of hits.slice(0, 1)) { // 가장 확실한 것 하나만
+        const x = T.ox + h.x * T.s, y = T.oy + h.y * T.s, r = Math.max(22, h.r * T.s + 12); tap.push({ x, y, r, t: h });
+        ctx.strokeStyle = h.sure ? '#c8f169' : '#ffe27a'; ctx.lineWidth = h.sure ? 5 : 3; ctx.setLineDash(h.sure ? [] : [7, 7]); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke(); ctx.setLineDash([]);
       }
-      const st = $('#camStat', box);
-      if (hits.length) { st.textContent = `공 후보 ${hits.length}개${hits[0].dist ? ` · 가장 유력 ${hits[0].dist.toFixed(1)}m` : ''}`; if (Date.now() - lastHit > 1500) { vibrate(120); lastHit = Date.now(); } }
-      else st.textContent = '탐색 중…';
-      cam.t = setTimeout(loop, 110);
+      const now = Date.now();
+      if (top) {
+        say(top.sure ? `⚪ 공이에요! 앞으로 ${top.dist.toFixed(1)}m` : `❓ 공일 수도 있어요 · ${top.dist.toFixed(1)}m 앞을 확인해 보세요`);
+        if (top.sure) {
+          seenAt = now; if (now - told > 6000) { told = now; vibrate([80, 50, 80]); speak(`공이 보여요. ${Math.max(1, Math.round(top.dist))}미터 앞이에요`); }
+          if (me && Sensors.alphaAbs != null) { const a = toRad(top.bearing); L0.marks = [...L0.marks.filter(m => !m.cam), { ...fromLocal(L0.start, { x: me.x + Math.sin(a) * top.dist, y: me.y + Math.cos(a) * top.dist }), sigma: Math.max(1.5, Math.hypot(acc * 0.7, top.err)), cam: true }]; } // 카메라를 닫아도 화살표가 그 자리로
+        }
+      } else if (me && Sensors.alphaAbs != null) {
+        // 안 보임: 비춘 땅을 '찾아본 곳'으로 (멀수록·위치가 부정확할수록 덜 믿음) → 3초마다 다음 갈 곳을 다시 계산
+        if (now - seenAt > 4000) sweep(L0.seen, me, view, T, acc);
+        if (now - estAt > 3000) { estAt = now; est = computeEst(); }
+        const gd = guidance(est, me), rel = relativeArrow(gd.bearing, cameraAxis(R).bearing);
+        say(gd.dist > 12 ? `${Math.abs(rel) < 25 ? '⬆ 앞으로' : rel > 0 ? '➡ 오른쪽으로' : '⬅ 왼쪽으로'} ${Math.round(gd.dist)}m 더 가요` : Math.abs(rel) > 40 && gd.dist > 4 ? `${rel > 0 ? '➡ 오른쪽' : '⬅ 왼쪽'}을 비춰 보세요` : '땅을 천천히 비춰 주세요');
+      } else say('땅을 천천히 비춰 주세요');
+      mine.t = setTimeout(loop, Math.max(40, Math.min(250, (performance.now() - t0) * 0.6))); // 느린 폰은 쉬는 시간을 늘림
     };
     loop();
   } catch (e) {
-    $('#camStat', box).textContent = '카메라를 열 수 없어요 · 휴대폰 설정에서 이 앱의 카메라를 허용해 주세요';
+    say('카메라를 열 수 없어요 · 휴대폰 설정에서 이 앱의 카메라를 허용해 주세요');
+  }
+}
+// 지금 화면에 들어온 땅(1.5m 칸)마다 '공이 있었다면 봤을 확률'을 조금씩 올림 · 풀에 숨은 공이 있으니 끝까지 70%를 넘기지 않음
+function sweep(seen, me, view, T, acc) {
+  const C = 1.5, g = groundView(view, T.vw, T.vh), opt = { f: view.f, cx: T.vw / 2, cy: T.vh / 2, screenAngle: view.screenAngle }, trust = Math.max(0.3, Math.min(1, 4 / acc));
+  const ci = Math.floor(me.x / C), cj = Math.floor(me.y / C), x0 = -T.ox / T.s, y0 = -T.oy / T.s;
+  for (let i = ci - 6; i <= ci + 6; i++) for (let j = cj - 6; j <= cj + 6; j++) {
+    const p = project(view.R, { x: (i + 0.5) * C - me.x, y: (j + 0.5) * C - me.y, z: -view.eye }, opt);
+    if (!p.visible || p.x < x0 || p.y < y0 || p.x > T.vw - x0 || p.y > T.vh - y0) continue;
+    const r = g.expR(p.x, p.y) * Math.min(1, 1280 / Math.max(T.vw, T.vh)), cap = r >= 6 ? 0.7 : r >= 3.5 ? 0.5 : r >= 2.5 ? 0.25 : 0; if (!cap) continue;
+    const k = i + ',' + j, v = seen[k] || 0, to = cap * trust; if (v < to) seen[k] = +(v + (to - v) * 0.2).toFixed(3);
   }
 }
 function stopCam() { if (cam) { clearTimeout(cam.t); cam.stop && cam.stop(); cam = null; } }
@@ -352,18 +386,18 @@ async function found() {
   const fb = $('#bFound'); if (fb) { fb.disabled = true; fb.textContent = '📡 재는 중…'; }
   // 골프 치기에서 온 공: 거리 재기·결과 카드는 골프 치기 쪽 [찾았어요]가 맡음 (기록 한 번만)
   if (L0.fromPlay && S.round?.liveShot) {
-    if (Sensors.pos && est?.stats) { const q = toLocal(L0.start, Sensors.pos), st = est.stats, dx = q.x - st.mean.x, dy = q.y - st.mean.y, c = Math.cos(st.angle), s = Math.sin(st.angle); lostLog.push({ ts: Date.now(), z2: ((dx * c + dy * s) / Math.max(2, st.sd1)) ** 2 + ((-dx * s + dy * c) / Math.max(2, st.sd2)) ** 2, err: Math.hypot(dx, dy), club: L0.club }); try { localStorage.setItem('pinpoint.lostLog', JSON.stringify(lostLog.slice(-50))); } catch {} }
+    if (Sensors.pos && est?.stats) { const q = toLocal(L0.start, Sensors.pos), st = computeEst(true).stats, dx = q.x - st.mean.x, dy = q.y - st.mean.y, c = Math.cos(st.angle), s = Math.sin(st.angle); lostLog.push({ v: 2, ts: Date.now(), z2: ((dx * c + dy * s) / Math.max(2, st.sd1)) ** 2 + ((-dx * s + dy * c) / Math.max(2, st.sd2)) ** 2, err: Math.hypot(dx, dy), club: L0.club }); try { localStorage.setItem('pinpoint.lostLog', JSON.stringify(lostLog.slice(-50))); } catch {} }
     vibrate([80, 60, 80]); S.lost = null; save('lost'); App_.go('play?found'); return;
   }
   const f = Sensors.pos ? await sampleFix(1500) : null;
   if (f) {
     const q = toLocal(L0.start, f);
     // 추정 정확도 학습: 실제 위치의 정규화 오차
-    const st = est.stats, dx = q.x - st.mean.x, dy = q.y - st.mean.y;
+    const st = computeEst(true).stats, dx = q.x - st.mean.x, dy = q.y - st.mean.y;
     const c = Math.cos(st.angle), s = Math.sin(st.angle);
     const u = dx * c + dy * s, v = -dx * s + dy * c;
     const z2 = (u / Math.max(2, st.sd1)) ** 2 + (v / Math.max(2, st.sd2)) ** 2;
-    lostLog.push({ ts: Date.now(), z2, err: Math.hypot(dx, dy), club: L0.club });
+    lostLog.push({ v: 2, ts: Date.now(), z2, err: Math.hypot(dx, dy), club: L0.club });
     try { localStorage.setItem('pinpoint.lostLog', JSON.stringify(lostLog.slice(-50))); } catch {}
     // 비거리 학습 (풀샷이었다고 가정)
     const total = distance(L0.start, f), rollF = clubType(L0.club)?.roll || 0.03;
