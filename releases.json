@@ -4,6 +4,21 @@
  "repo": "funwings77-sudo/golf",
  "releases": [
   {
+   "version": "1.0.82",
+   "code": 83,
+   "date": "2027-01-01T01:30:46.299Z",
+   "bytes": 6281658,
+   "sha256": "77b34c7bba5fafb4268bce2f7462f113920a363b2347056008ffb9e56ffb1121",
+   "url": "https://github.com/funwings77-sudo/golf/releases/download/v1.0.82/pinpoint-caddie-1.0.82.apk",
+   "page": "https://github.com/funwings77-sudo/golf/releases/tag/v1.0.82",
+   "notes": [
+    "화면이 아주 단순해졌어요: 아래 메뉴 4칸(더보기·그린·골프 치기·공 찾기)",
+    "그린을 누르면 카메라가 바로 열리고 등고선이 더 빨리 나와요",
+    "공 찾기: 방향만 누르면 바로 안내, 카메라가 공을 더 정확하게 찾아요",
+    "다른 기능은 더보기 안에 그대로 있어요"
+   ]
+  },
+  {
    "version": "1.0.81",
    "code": 82,
    "date": "2027-01-01T00:48:24.449Z",
@@ -1076,6 +1091,6 @@
    ]
   }
  ],
- "latest": "1.0.81",
- "updatedAt": "2027-01-01T00:48:29.698Z"
+ "latest": "1.0.82",
+ "updatedAt": "2027-01-01T01:30:51.587Z"
 }

@@ -1,9 +1,9 @@
 {
   "packageId": "io.github.funwings77sudo.pinpoint",
-  "versionName": "1.0.81",
-  "versionCode": 100082,
+  "versionName": "1.0.82",
+  "versionCode": 100083,
   "bytes": 1195092,
-  "sha256": "0cfb92dc95cd803e2e9406293007c66d33132a451ea6843d9bf17885d4617073",
-  "builtAt": "2027-01-01T00:48:21.541Z",
+  "sha256": "123ec0bc4deac4961a7b364f8958825efea9ac4991b843841af045048bf49dec",
+  "builtAt": "2027-01-01T01:30:42.457Z",
   "platform": "Wear OS 3+"
 }
