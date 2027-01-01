@@ -415,7 +415,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 if (scanFrames >= scanTarget || nPts >= MAX_POINTS) finishReq = true;
             }
             if (finishReq && ballA != null && holeA != null && step != 3 && step != 4) { step = 3; showStep(); writeResult(); return; }
-            if (step == 4) { surfLines = null; liveFrame(frame, cam, ov); }
+            if (step == 4) { if (depthOn && tracking) surfaceFrame(frame, cam); liveFrame(frame, cam, tracking && ov != null ? withSurface(ov, surfLines, cam.getPose().getTranslation()) : ov); } // 잰 뒤에도 사물·그린을 감싸는 선은 계속
             else if (step < 3 && scanWanted && !survey) {
                 if (!tracking) surfLines = null; else if (depthOn) surfaceFrame(frame, cam);
                 SurfaceLines.Lines sl = surfLines; boolean real = sl != null && sl.w.length > 0;
@@ -531,11 +531,11 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             float fx = h.tx() - b.tx(), fz = h.tz() - b.tz(), D = (float) Math.hypot(fx, fz); if (D < 1e-3) return;
             fx /= D; fz /= D; float rx = -fz, rz = fx; // 오른쪽 = 앞 × 위
             JSONArray L = d.optJSONArray("lines"); int n = L == null ? 0 : L.length();
-            float[][] W = new float[n][]; int[] C = new int[n]; float[] Wd = new float[n]; boolean[] Ds = new boolean[n];
+            float[][] W = new float[n][]; int[] C = new int[n]; float[] Wd = new float[n]; boolean[] Ds = new boolean[n], Tr = new boolean[n];
             for (int i = 0; i < n; i++) {
                 JSONObject o = L.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float[] w = new float[q.length()];
                 for (int k = 0; k + 2 < q.length(); k += 3) { float x = (float) (q.getDouble(k) / scale), y = (float) (q.getDouble(k + 1) / scale), z = (float) (q.getDouble(k + 2) / scale); w[k] = b.tx() + x * rx + y * fx; w[k + 1] = b.ty() + z; w[k + 2] = b.tz() + x * rz + y * fz; }
-                W[i] = w; C[i] = color(o.optJSONArray("c"), 0xCCFFFFFF); Wd[i] = (float) o.optDouble("w", 2); Ds[i] = o.optBoolean("dash", false);
+                W[i] = w; C[i] = color(o.optJSONArray("c"), 0xCCFFFFFF); Wd[i] = (float) o.optDouble("w", 2); Ds[i] = o.optBoolean("dash", false); Tr[i] = o.optBoolean("t", false);
             }
             JSONArray B = d.optJSONArray("labels"); int m = B == null ? 0 : B.length();
             float[][] LW = new float[m][3]; String[] LT = new String[m]; int[] LC = new int[m];
@@ -543,7 +543,7 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
                 JSONObject o = B.getJSONObject(i); JSONArray q = o.getJSONArray("p"); float x = (float) (q.getDouble(0) / scale), y = (float) (q.getDouble(1) / scale), z = (float) (q.getDouble(2) / scale);
                 LW[i] = new float[]{b.tx() + x * rx + y * fx, b.ty() + z, b.tz() + x * rz + y * fz}; LT[i] = o.optString("t"); LC[i] = color(o.optJSONArray("c"), 0xE6000000);
             }
-            ov = new SurfaceLines.Lines(W, C, Wd, Ds, LW, LT, LC); ovInfo = d.optString("info", "");
+            SurfaceLines.Lines nl = new SurfaceLines.Lines(W, C, Wd, Ds, LW, LT, LC); nl.terrain = Tr; ov = nl; ovInfo = d.optString("info", "");
             showStep();
         } catch (Exception ignored) { }
     }
@@ -598,6 +598,20 @@ public class DepthActivity extends Activity implements GLSurfaceView.Renderer {
             }
         }
         overlay.setLive(scr, vis, cz, ln);
+    }
+    // 퍼팅 길(위) + 지금 보이는 실제 표면의 선(아래) · 앱이 보낸 성긴 등고선·격자(t)는 실제 표면 선이 없는 먼 곳(3.2m 밖)에만
+    private SurfaceLines.Lines mixed, mixO, mixS;
+    private SurfaceLines.Lines withSurface(SurfaceLines.Lines o, SurfaceLines.Lines s, float[] c) {
+        if (s == null || s.w.length == 0) return o; if (mixed != null && mixO == o && mixS == s) return mixed;
+        List<float[]> W = new ArrayList<>(), LW = new ArrayList<>(); List<Integer> C = new ArrayList<>(), LC = new ArrayList<>(); List<Float> D = new ArrayList<>(); List<Boolean> S = new ArrayList<>(), F = new ArrayList<>(); List<String> LT = new ArrayList<>();
+        for (int i = 0; i < o.w.length; i++) {
+            float[] p = o.w[i]; if (o.terrain == null || !o.terrain[i]) { W.add(p); C.add(o.c[i]); D.add(o.wd[i]); S.add(o.dash[i]); F.add(false); continue; }
+            for (int a = 0; a < p.length; ) { if (Math.hypot(p[a] - c[0], p[a + 2] - c[2]) < 3.2) { a += 3; continue; } int b = a; while (b < p.length && Math.hypot(p[b] - c[0], p[b + 2] - c[2]) >= 3.2) b += 3; if (b - a >= 6) { W.add(Arrays.copyOfRange(p, a, b)); C.add(o.c[i]); D.add(o.wd[i]); S.add(o.dash[i]); F.add(false); } a = b; }
+        }
+        for (int i = 0; i < s.w.length; i++) { W.add(s.w[i]); C.add(s.c[i]); D.add(s.wd[i]); S.add(s.dash[i]); F.add(s.fill != null && s.fill[i]); }
+        for (int i = 0; i < o.lt.length; i++) { LW.add(o.lw[i]); LT.add(o.lt[i]); LC.add(o.lc[i]); } for (int i = 0; i < s.lt.length; i++) { LW.add(s.lw[i]); LT.add(s.lt[i]); LC.add(s.lc[i]); }
+        int n = W.size(), m = LT.size(); int[] cc = new int[n], lc = new int[m]; float[] dd = new float[n]; boolean[] ss = new boolean[n], ff = new boolean[n]; for (int i = 0; i < n; i++) { cc[i] = C.get(i); dd[i] = D.get(i); ss[i] = S.get(i); ff[i] = F.get(i); } for (int i = 0; i < m; i++) lc[i] = LC.get(i);
+        SurfaceLines.Lines r = new SurfaceLines.Lines(W.toArray(new float[0][]), cc, dd, ss, LW.toArray(new float[0][]), LT.toArray(new String[0]), lc); r.fill = ff; mixO = o; mixS = s; return mixed = r;
     }
     // 굴곡을 재기 전: AR이 진짜로 찾은 바닥 안에만 격자 (짐작으로 사물 위를 지나가는 선은 그리지 않음)
     private SurfaceLines.Lines planeLines; private long planeAt = 0;

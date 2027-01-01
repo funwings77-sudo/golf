@@ -86,6 +86,11 @@ public class SurfaceLinesTest {
         assertTrue("첫 장부터", new SurfaceLines().lines(m, d, W, H, F, F, CX, CY).w.length > 10);
     }
     static final Sdf OBJ = (x, y, z) -> Math.min(y, Math.min(Math.max(Math.hypot(x + .3, z + 1.5) - .18, y - .45), Math.max(y - .35, Math.max(Math.abs((x - .3) * .87 + (z + 1.35) * .5) - .16, Math.abs((z + 1.35) * .87 - (x - .3) * .5) - .13))));
+    static final Sdf STEEP = (x, y, z) -> y - (.14 * Math.exp(-((x + .25) * (x + .25) / .12 + (z + 1.5) * (z + 1.5) / .1)) + .10 * Math.exp(-((x - .35) * (x - .35) / .25 + (z + 1.6 + .2 * x) * (z + 1.6 + .2 * x) / .05)) + .04 * Math.exp(-((x + .5) * (x + .5) / .1 + (z + 1.0) * (z + 1.0) / .08)) - .012 * z);
+    @Test public void noHoleOnSteepHill() { // 가파른 언덕을 사물 옆면으로 잘못 봐서 가운데가 비면 안 됨: 봉우리를 두르는 닫힌 고리가 겹겹이
+        for (long seed : new long[]{5, 9}) { SurfaceLines s = new SurfaceLines(); SurfaceLines.Lines l = null; float[] m = pose(1.5, 42); for (int i = 0; i < 20; i++) l = s.compute(render(STEEP, m, 0.01, seed * 100 + i), W, H, F, F, CX, CY, m);
+            int closed = 0; for (int i = 0; i < l.w.length; i++) if (l.fill[i] && SurfaceLines.inside(l.w[i], -.2f, -1.5f)) closed++; System.out.println("steep hill rings " + closed); assertTrue("고리 " + closed, closed >= 5); }
+    }
     @Test public void noLineAcrossGap() { // 책상(높이 0.7m) 끝과 바닥 사이 허공에는 선이 없음
         Sdf s = (x, y, z) -> Math.min(y, Math.max(y - 0.7, -1.2 - z)); SurfaceLines.Lines l = run(s, pose(1.4, 35), 0.004, 8); assertTrue(l.w.length > 10); assertTrue("" + worst(s, l), worst(s, l) < 0.03);
     }

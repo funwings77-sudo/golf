@@ -222,17 +222,18 @@ export function greenOverlay(scan, result = null, { info = '' } = {}) {
   const W = Math.min(-g.x0, 2.5), y0 = Math.max(g.y0, -0.8), y1 = Math.min(g.y0 + (g.ny - 1) * g.dx, scan.D + 1.2);
   const seg = pts => pts.flatMap(([x, y]) => [x, y, H(x, y) + up]);
   // 🗺️ 잰 표면의 굴곡: 등고선(낮음 파랑 → 높음 주황, 10cm마다 굵게) · 능선(노랑)·골(진한 파랑)
+  //  t: true = 지형 선 → 네이티브는 가까운 곳에서 이 선 대신 지금 보이는 실제 표면을 감싸는 선을 그림
   const surf = gridSurface(g), back = 1, fr = lineFrame({ x: 0, y: 0 }, { x: 0, y: scan.D }, back), box = p => p.x >= -W && p.x <= W && p.y >= y0 && p.y <= y1, flat = pts => pts.flatMap(q => [q.x, q.y - back, surf.height(q.x, q.y - back) + up]);
   const topo = contours(surf, fr, box, { rMax: y1 + back + W, halfW: W }), sp = Math.max(0.01, topo.hi - topo.lo);
-  for (const L of topo.lines) { const t = (L.level - topo.lo) / sp, q = t < 0.5 ? t * 2 : t * 2 - 1, c = t < 0.5 ? [88 + 167 * q, 180 + 75 * q, 255] : [255, 255 - 96 * q, 255 - 188 * q]; for (const pts of joinSegs(L.segs)) if (pts.length > 2) lines.push({ p: flat(pts), c: [...c.map(Math.round), 0.95], w: L.major ? 2.8 : 1.7 }); }
+  for (const L of topo.lines) { const t = (L.level - topo.lo) / sp, q = t < 0.5 ? t * 2 : t * 2 - 1, c = t < 0.5 ? [88 + 167 * q, 180 + 75 * q, 255] : [255, 255 - 96 * q, 255 - 188 * q]; for (const pts of joinSegs(L.segs)) if (pts.length > 2) lines.push({ p: flat(pts), c: [...c.map(Math.round), 0.95], w: L.major ? 2.8 : 1.7, t: true }); }
   for (const r of ridgeLines(surf, fr, box, { rMax: y1 + back, half: W, h0: 0 })) {
-    const on = r.kind === 'ridge', m = r.pts[r.pts.length >> 1]; lines.push({ p: flat(r.pts), c: on ? [255, 224, 102, 0.25] : [47, 107, 255, 0.25], w: 10 }, { p: flat(r.pts), c: on ? [255, 224, 102, 1] : [47, 107, 255, 1], w: 2.2 }); // 부드러운 띠 + 가는 심
+    const on = r.kind === 'ridge', m = r.pts[r.pts.length >> 1]; lines.push({ p: flat(r.pts), c: on ? [255, 224, 102, 0.25] : [47, 107, 255, 0.25], w: 10, t: true }, { p: flat(r.pts), c: on ? [255, 224, 102, 1] : [47, 107, 255, 1], w: 2.2, t: true }); // 부드러운 띠 + 가는 심
     labels.push({ p: [m.x, m.y - back, surf.height(m.x, m.y - back) + 0.04], t: on ? '능선' : '골', c: on ? [138, 106, 0, 0.9] : [31, 95, 159, 0.9] });
   }
   // 지형선: 0.5m마다 표면을 덮음 (평평한 그린에도 늘 깔림) · 1m는 진하게
   const mesh = v => (Math.abs(v - Math.round(v)) < 0.01 ? { c: [237, 255, 220, 0.8], w: 1.6 } : { c: [237, 255, 220, 0.5], w: 1.1 });
-  for (let x = -Math.floor(W * 2) / 2; x <= W + 1e-6; x += 0.5) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(x) }); }
-  for (let y = Math.ceil(y0 * 2) / 2; y <= y1 + 1e-6; y += 0.5) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(y) }); }
+  for (let x = -Math.floor(W * 2) / 2; x <= W + 1e-6; x += 0.5) { const pts = []; for (let y = y0; y <= y1 + 1e-6; y += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(x), t: true }); }
+  for (let y = Math.ceil(y0 * 2) / 2; y <= y1 + 1e-6; y += 0.5) { const pts = []; for (let x = -W; x <= W + 1e-6; x += 0.1) pts.push([x, y]); lines.push({ p: seg(pts), ...mesh(y), t: true }); }
   // 경사 화살표: 1m마다 내리막 쪽으로, 길이 ∝ 경사 (2% = 25cm)
   for (let x = -Math.floor(W); x <= Math.floor(W); x += 1) for (let y = Math.ceil(y0); y <= y1; y += 1) {
     const gx = (H(x + 0.25, y) - H(x - 0.25, y)) / 0.5, gy = (H(x, y + 0.25) - H(x, y - 0.25)) / 0.5, m = Math.hypot(gx, gy);

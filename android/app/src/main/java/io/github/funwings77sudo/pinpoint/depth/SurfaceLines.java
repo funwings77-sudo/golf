@@ -26,6 +26,7 @@ final class SurfaceLines {
         final float[][] w; final int[] c; final float[] wd; final boolean[] dash;
         final float[][] lw; final String[] lt; final int[] lc;
         float step = 0; // 등고선 간격(m) · 0 = 없음
+        boolean[] terrain; // 앱이 보낸 선 가운데 지형(등고선·격자)인 것
         boolean[] fill; // 안쪽이 더 높은 닫힌 등고선 → 옅게 칠함 (겹칠수록 진해져 높은 곳이 진하게 보임) · null = 없음
         Lines(float[][] w, int[] c, float[] wd, boolean[] dash, float[][] lw, String[] lt, int[] lc) { this.w = w; this.c = c; this.wd = wd; this.dash = dash; this.lw = lw; this.lt = lt; this.lc = lc; }
     }
@@ -94,7 +95,8 @@ final class SurfaceLines {
             if (!joined(d, a, k) || !joined(d, k, b) || !joined(d, c, k) || !joined(d, k, e)) continue; // 물체 가장자리(깊이가 섞여 부정확)는 뺌
             float ax = X[b] - X[a], ay = Y[b] - Y[a], az = Z[b] - Z[a], bx = X[e] - X[c], by = Y[e] - Y[c], bz = Z[e] - Z[c];
             float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-            if (ny * ny < 0.2f * (nx * nx + ny * ny + nz * nz)) { int ix = Math.round(X[k] / CELL), iz = Math.round(Z[k] / CELL), q = Math.floorMod(iz, N) * N + Math.floorMod(ix, N); if (wx[q] != ix || wz[q] != iz) { wx[q] = ix; wz[q] = iz; wallN[q] = 0; } wallN[q]++; wallT[q] = shots; continue; } // 벽처럼 선 면(63°↑)은 위에서 본 지도에 넣지 않음
+            if (ny * ny < 0.2f * (nx * nx + ny * ny + nz * nz)) { int ix = Math.round(X[k] / CELL), iz = Math.round(Z[k] / CELL), q = Math.floorMod(iz, N) * N + Math.floorMod(ix, N); if (wx[q] != ix || wz[q] != iz) { wx[q] = ix; wz[q] = iz; wallN[q] = lieN[q] = 0; } wallN[q]++; wallT[q] = shots; continue; } // 벽처럼 선 면(63°↑)은 위에서 본 지도에 넣지 않음
+            { int ix = Math.round(X[k] / CELL), iz = Math.round(Z[k] / CELL), q = Math.floorMod(iz, N) * N + Math.floorMod(ix, N); if (wx[q] == ix && wz[q] == iz) lieN[q]++; }
             // 멀수록 한 점이 덮는 땅이 넓음 → 그만큼 둘레 칸에도 (표면 기울기를 따라 높이를 맞춰서)
             float gx = -nx / ny, gz = -nz / ny, foot = d[k] * d[k] / Math.max(0.3f, m[13] - Y[k]) / fy; int r = Math.min(2, Math.round(foot * 0.55f / CELL)), ix0 = Math.round(X[k] / CELL), iz0 = Math.round(Z[k] / CELL);
             for (int jz = -r; jz <= r; jz++) for (int jx = -r; jx <= r; jx++) {
@@ -114,7 +116,7 @@ final class SurfaceLines {
     }
     // 프레임 맞추기: 한 장마다 통째로 뜨거나 기우는 오차(거리 비율 · 자세)를 쌓인 지도와 비교해 뺌 → 겹칠 때 뭉개지지 않음
     //  첫 장이 기준이 되지 않게, 지도도 1/n만큼 새 장 쪽으로 옮김 (= 치우침까지 모든 장의 평균)
-    private int frames = 0, shots = 0; private final int[] wx = new int[N * N], wz = new int[N * N], wallN = new int[N * N], wallT = new int[N * N]; // 사물 옆면이 서 있는 칸
+    private int frames = 0, shots = 0; private final int[] wx = new int[N * N], wz = new int[N * N], wallN = new int[N * N], wallT = new int[N * N], lieN = new int[N * N]; // 사물 옆면이 서 있는 칸
 
     private void align(List<Integer> hit, float cx, float cz) {
         double[] p = new double[3]; double lim = 0.06; int used = 0;
@@ -150,7 +152,7 @@ final class SurfaceLines {
             h[k] = hgt[q]; sg[k] = (float) Math.max(1 / Math.sqrt(wt[q]), FLOOR * tol(Math.sqrt(x * x + y * y + z * z))); // 평균 낸 뒤 남은 오차 (치우침은 평균으로 안 줄어서 아래 한도를 둠)
         }
         // 사물 옆면이 선 칸과 그 둘레는 지도에서 뺌 → 바닥과 윗면이 섞여 가짜 비탈이 생기지 않음 (옆면 선은 drape가 그림)
-        boolean[] wall = new boolean[n]; for (int j = 1; j < M - 1; j++) for (int i = 1; i < M - 1; i++) { int ix = ox + i, iz = oz + j, q = Math.floorMod(iz, N) * N + Math.floorMod(ix, N); if (wx[q] == ix && wz[q] == iz && wallN[q] >= 3 && shots - wallT[q] < 40) for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) wall[(j + b) * M + i + a] = true; }
+        boolean[] wall = new boolean[n]; for (int j = 1; j < M - 1; j++) for (int i = 1; i < M - 1; i++) { int ix = ox + i, iz = oz + j, q = Math.floorMod(iz, N) * N + Math.floorMod(ix, N); if (wx[q] == ix && wz[q] == iz && wallN[q] >= 3 && wallN[q] > lieN[q] && shots - wallT[q] < 40) for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) wall[(j + b) * M + i + a] = true; }
         for (int k = 0; k < n; k++) if (wall[k]) h[k] = Float.NaN;
         fill(h, sg, wall);
         h = smooth2(h, 7); curve(h, sg, 6, 0.6); curve(h, sg, 12, 0.4);
@@ -159,7 +161,7 @@ final class SurfaceLines {
 
         // 높이 범위(색) · 등고선 간격: 60cm 네모마다 높이 차를 보고 그 안에 6줄쯤 · 남은 오차보다 촘촘하게는 안 그림
         float[] ys = new float[n], ss = new float[n]; int c = 0; for (int k = 0; k < n; k++) if (h[k] == h[k]) { ys[c] = h[k]; ss[c++] = sg[k]; }
-        Out o = new Out(); if (c < 60) { drape(o, null, ox, oz, 0, Float.NaN, 0); return o.done(); } // 지도가 아직 없어도 보이는 표면에는 바로 선을 그림
+        Out o = new Out(); if (c < 60) { drape(o, null, ox, oz, Float.NaN, 0); return o.done(); } // 지도가 아직 없어도 보이는 표면에는 바로 선을 그림
         Arrays.sort(ys, 0, c); Arrays.sort(ss, 0, c); float lo = ys[(int) (c * 0.03f)], hi = ys[(int) (c * 0.97f)]; if (hi - lo < 0.02f) hi = lo + 0.02f;
         if (!Float.isNaN(lastLo) && Math.abs(lo - lastLo) < 0.2f && Math.abs(hi - lastHi) < 0.2f) { lo = lastLo + (lo - lastLo) * 0.2f; hi = lastHi + (hi - lastHi) * 0.2f; }
         lastLo = lo; lastHi = hi;
@@ -168,13 +170,15 @@ final class SurfaceLines {
         lastStep = step;
 
         h = trim(h); // 재지 못한 곳 바로 옆(7cm)은 덜 정확해서 선을 안 그림
+        float ds = drape(o, h, ox, oz, lo, hi); boolean things = ds > 0; if (things && step > ds) step = ds; // 사물이 있으면 윗면·둘레도 옆면과 같은 간격 → 옆에서 위까지 한 벌의 고리로 이어짐
         creases(o, h, ox, oz);
         float[] full = h; snap = new Snap(full, sg, ox, oz); h = h.clone(); for (int k = 0; k < n; k++) if (sg[k] > SURE * step) h[k] = Float.NaN; // 아직 덜 잰 칸(오차가 줄 간격에 비해 큼)에는 등고선을 안 그림 · 격자만
-        TreeMap<Integer, List<float[]>> main = iso(h, level, ox, oz, step, 0); int levels = 0; TreeMap<Integer, float[]> big = new TreeMap<>(), small = new TreeMap<>();
-        float base = (float) Math.floor(lo / (5 * step)) * 5 * step;
+        TreeMap<Integer, List<float[]>> main = iso(h, level, ox, oz, step, 0, zero(lo, step)); int levels = 0; TreeMap<Integer, float[]> big = new TreeMap<>(), small = new TreeMap<>();
+        int k0 = zero(lo, step); float base = k0 * step; // 높이 0 = 가장 낮은 땅 → 숫자가 바닥에서 잰 높이 · 굵은 줄은 거기서 5줄마다
         for (Map.Entry<Integer, List<float[]>> en : main.entrySet()) {
-            boolean idx = en.getKey() % 5 == 0; float y = en.getKey() * step; int col = heightColor((y - lo) / (hi - lo)); float[] best = null; boolean any = false;
-            for (float[] p : en.getValue()) { float L = length(p); if (L < 0.16f) continue; any = true; o.add(p, col, idx ? 2.6f : 1.4f, false); if (higherInside(p, h, ox, oz)) o.fillLast(); if (L > 0.4f && (best == null || L > length(best))) best = p; }
+            boolean idx = Math.floorMod(en.getKey() - k0, 5) == 0; if (things && en.getKey() == k0) continue; float y = en.getKey() * step; // 바닥 높이 그대로인 줄은 잡음이라 뺌
+            int col = heightColor((y - lo) / (hi - lo)); float[] best = null; boolean any = false;
+            for (float[] p : en.getValue()) { float L = length(p); if (L < 0.16f || (things && L < 0.3f && Math.hypot(p[0] - p[p.length - 3], p[2] - p[p.length - 1]) > 1e-4)) continue; any = true; o.add(p, col, idx ? 2.6f : 1.4f, false); if (higherInside(p, h, ox, oz)) o.fillLast(); if (L > 0.4f && (best == null || L > length(best))) best = p; }
             if (any) levels++;
             if (best != null) (idx ? big : small).put(en.getKey(), best);
         }
@@ -182,36 +186,36 @@ final class SurfaceLines {
         int pk = -1; for (int k = 0; k < n; k++) if (h[k] == h[k] && !level[k] && (pk < 0 || h[k] > h[pk])) pk = k;
         for (TreeMap<Integer, float[]> t : java.util.Arrays.asList(big, small)) for (Map.Entry<Integer, float[]> en : t.entrySet()) o.labelAt(en.getValue(), pk < 0 ? 0 : onRay(en.getValue(), x(pk, ox), z(pk, oz), m[12], m[14]), cm(en.getKey() * step - base), t == big ? 0xB3141E18 : 0x73141E18);
         // 간곡선: 줄이 적은 완만한 표면이면 반 칸 높이를 점선으로
-        if (levels > 0 && levels < 6 && step / 2 >= min * 0.5f) for (Map.Entry<Integer, List<float[]>> en : iso(h, level, ox, oz, step, 0.5f).entrySet())
+        if (levels > 0 && levels < 6 && step / 2 >= min * 0.5f) for (Map.Entry<Integer, List<float[]>> en : iso(h, level, ox, oz, step, 0.5f, k0).entrySet())
             for (float[] p : en.getValue()) if (length(p) > 0.3f) o.add(p, heightColor(((en.getKey() + 0.5f) * step - lo) / (hi - lo)), 1.1f, true);
-        mesh(o, full, ox, oz, levels < 3 ? 1f : 0.45f);
-        drape(o, full, ox, oz, step, lo, hi);
+        mesh(o, full, ox, oz, things ? 0.3f : levels < 3 ? 1f : 0.45f);
         Lines r = o.done(); r.step = levels > 0 ? step : 0; return r;
     }
     // ---------- 사물 감싸기 ----------
     private static final class View { final float[] d, m; final int w, h; final float fx, fy, cx, cy; View(float[] d, int w, int h, float fx, float fy, float cx, float cy, float[] m) { this.d = d; this.w = w; this.h = h; this.fx = fx; this.fy = fy; this.cx = cx; this.cy = cy; this.m = m; } }
     private View view;
     /** 위에서 본 지도에 없는 표면(사물 옆면 · 아직 안 쌓인 곳)에 깊이 영상에서 바로 선을 뽑음: 같은 높이를 이은 선이 사물을 감쌈 + 20cm 바탕 격자 */
-    private void drape(Out o, float[] map, int ox, int oz, float step, float lo, float hi) {
-        View q = view; if (q == null) return; int st = Math.max(1, Math.round(Math.max(q.w, q.h) / 160f)), W = q.w / st, H = q.h / st, n = W * H; float fx = q.fx / st, fy = q.fy / st, cx = q.cx / st, cy = q.cy / st; float[] m = q.m, d = new float[n];
+    private float drape(Out o, float[] map, int ox, int oz, float lo, float hi) { // 돌려줌: 쓴 간격(m) · 0 = 선 면이 없음
+        View q = view; if (q == null) return 0; int st = Math.max(1, Math.round(Math.max(q.w, q.h) / 160f)), W = q.w / st, H = q.h / st, n = W * H; float fx = q.fx / st, fy = q.fy / st, cx = q.cx / st, cy = q.cy / st; float[] m = q.m, d = new float[n];
         for (int v = 0; v < H; v++) for (int u = 0; u < W; u++) { float z = q.d[v * st * q.w + u * st]; d[v * W + u] = z >= MIN_D && z <= MAX_D ? z : 0; }
         // 1/거리는 평평한 면에서 영상 좌표에 정비례 → 마주 보는 짝과 평균 내도 면이 휘지 않음 · 사물 가장자리는 넘지 않음
         int[] E = {1, W, W + 1, W - 1};
         for (int t = 0; t < 8; t++) { float[] a = d.clone(); for (int v = 1; v < H - 1; v++) for (int u = 1; u < W - 1; u++) { int k = v * W + u; if (a[k] <= 0) continue; float s = 4 / a[k], w = 4; for (int p = 0; p < 4; p++) { int e = E[p]; if (close(a, k - e, k) && close(a, k, k + e)) { float g = p < 2 ? 2 : 1; s += g / a[k - e] + g / a[k + e]; w += 2 * g; } } d[k] = w / s; } }
-        float[] X = new float[n], Y = new float[n], Z = new float[n]; boolean[] ok = new boolean[n], fl = new boolean[n], fX = new boolean[n], fZ = new boolean[n]; float yl = 1e9f, yh = -1e9f;
+        float[] X = new float[n], Y = new float[n], Z = new float[n]; boolean[] ok = new boolean[n], fl = new boolean[n], fX = new boolean[n], fZ = new boolean[n]; float yl = 1e9f, yh = -1e9f; int steep = 0;
         for (int v = 0; v < H; v++) for (int u = 0; u < W; u++) { int k = v * W + u; float z = d[k]; if (z <= 0) continue; float a = z * (u - cx) / fx, b = z * (cy - v) / fy; X[k] = m[0] * a + m[4] * b - m[8] * z + m[12]; Y[k] = m[1] * a + m[5] * b - m[9] * z + m[13]; Z[k] = m[2] * a + m[6] * b - m[10] * z + m[14]; }
         for (int v = 1; v < H - 1; v++) for (int u = 1; u < W - 1; u++) {
             int k = v * W + u; if (!close(d, k - 1, k) || !close(d, k, k + 1) || !close(d, k - W, k) || !close(d, k, k + W)) continue;
             float ax = X[k + 1] - X[k - 1], ay = Y[k + 1] - Y[k - 1], az = Z[k + 1] - Z[k - 1], bx = X[k + W] - X[k - W], by = Y[k + W] - Y[k - W], bz = Z[k + W] - Z[k - W];
             float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx, L = (float) Math.sqrt(nx * nx + ny * ny + nz * nz); if (L < 1e-9f) continue; nx /= L; ny /= L; nz /= L;
             if (map != null && ny * ny > 0.4f) { int i = Math.round(X[k] / CELL) - ox, j = Math.round(Z[k] / CELL) - oz; if (i >= 0 && j >= 0 && i < M && j < M) { float y = map[j * M + i]; if (y == y && Math.abs(y - Y[k]) < 0.03f) continue; } } // 지도에 있는 곳은 더 정밀한 지도 선을 씀
-            ok[k] = true; fl[k] = ny * ny < 0.9f; fX[k] = nx * nx < 0.6f; fZ[k] = nz * nz < 0.6f; yl = Math.min(yl, Y[k]); yh = Math.max(yh, Y[k]); // 면과 나란한 방향의 값은 잡음만 그리므로 뺌
+            ok[k] = true; fl[k] = ny * ny < 0.97f; if (ny * ny < 0.4f) steep++; fX[k] = ny * ny > 0.6f && nx * nx < 0.6f; fZ[k] = ny * ny > 0.6f && nz * nz < 0.6f; yl = Math.min(yl, Y[k]); yh = Math.max(yh, Y[k]); // 면과 나란한 방향의 값은 잡음만 그리므로 뺌
         }
-        if (yh < yl) return; if (lo != lo) { lo = yl; hi = yh; } float top = Math.max(hi, yh), s = 0.02f, rng = Math.max(0.02f, top - lo); // 사물 높이에 맞춰 간격: 2 · 5cm
-        if (yh - yl > 0.3f) s = 0.05f;  
-        for (Map.Entry<Integer, List<float[]>> en : march(Y, ok, fl, d, W, H, s, X, Y, Z).entrySet()) { boolean idx = en.getKey() % 5 == 0; float[] b = null; for (float[] p : en.getValue()) { float L = length(p); if (L < 0.1f) continue; o.add(p, heightColor((en.getKey() * s - lo) / rng), idx ? 2.6f : 1.4f, false); if (L > 0.25f && (b == null || L > length(b))) b = p; } if (b != null && idx) o.label(b, cm(Math.round((en.getKey() * s - lo) * 100) / 100f), 0xB3141E18); }
+        if (yh < yl) return 0; if (lo != lo) { lo = yl; hi = yh; } float top = Math.max(hi, yh), s = 0.02f, rng = Math.max(0.02f, top - lo); // 사물 높이에 맞춰 간격: 2 · 5cm
+        if (yh - yl > 0.55f) s = 0.05f; int z0 = Math.round(lo / s);  
+        for (Map.Entry<Integer, List<float[]>> en : march(Y, ok, fl, d, W, H, s, X, Y, Z).entrySet()) { boolean idx = Math.floorMod(en.getKey() - z0, 5) == 0; float[] b = null; for (float[] p : en.getValue()) { float L = length(p); if (L < 0.1f) continue; o.add(p, heightColor((en.getKey() * s - lo) / rng), idx ? 2.6f : 1.4f, false); if (L > 0.25f && (b == null || L > length(b))) b = p; } if (b != null && idx) o.label(b, cm((en.getKey() - z0) * s), 0xB3141E18); }
         float g = GRID * CELL; int col = 0x60 << 24 | MESH;
         for (int a = 0; a < 2; a++) for (List<float[]> ls : march(a == 0 ? X : Z, ok, a == 0 ? fX : fZ, d, W, H, g, X, Y, Z).values()) for (float[] p : ls) if (length(p) > 0.15f) o.add(p, col, MESH_W, false);
+        return steep > 40 ? s : 0;
     }
     // 영상 격자 위에서 값 f가 step의 배수인 곳을 3차원 선으로
     private static TreeMap<Integer, List<float[]>> march(float[] f, boolean[] ok, boolean[] use, float[] d, int W, int H, float step, float[] X, float[] Y, float[] Z) {
@@ -248,6 +252,8 @@ final class SurfaceLines {
             for (int a = 0; a < 2; a++) { float lo = a == 0 ? x0 : z0, hi = a == 0 ? x1 : z1, s0 = a == 0 ? z0 : x0, s1 = a == 0 ? z1 : x1; for (int i = (int) Math.ceil(lo / g); i * g <= hi && hi - lo < 20; i++) { List<Float> run = new ArrayList<>(); for (float t = s0; t <= s1 + 0.05f; t += 0.05f) { float x = a == 0 ? i * g : t, z = a == 0 ? t : i * g; if (t <= s1 && inside(p, x, z)) { run.add(x); run.add(p[1]); run.add(z); } else { if (run.size() >= 12) { float[] q = new float[run.size()]; for (int k = 0; k < q.length; k++) q[k] = run.get(k); o.add(q, (i % 5 == 0 ? 0xB0 : 0x70) << 24 | MESH, i % 5 == 0 ? MESH_BIG_W : MESH_W, false); } run.clear(); } } } } }
         return o.done();
     }
+    private int zeroK = 0; private float zeroS = 0;
+    private int zero(float lo, float step) { if (zeroS != step || Math.abs(lo / step - zeroK) > 0.8f) { zeroS = step; zeroK = Math.round(lo / step); } return zeroK; } // 경계에서 숫자가 왔다 갔다 하지 않게
     private static String cm(float v) { float q = Math.round(v * 1000) / 10f; return (q >= 0 ? "+" : "−") + (q == Math.rint(q) ? String.valueOf(Math.abs(Math.round(q))) : String.format(Locale.US, "%.1f", Math.abs(q))) + "cm"; }
     private static float pick(float want, float min) { for (float s : new float[]{0.005f, 0.01f, 0.02f, 0.05f}) if (s >= min && want <= s * 1.5f) return s; return 0.10f; }
     private static boolean same(float a, float b) { return Math.abs(a - b) < CLIFF; } // NaN이면 false
@@ -399,7 +405,7 @@ final class SurfaceLines {
     }
 
     // 높이가 (l + off)·step인 곳을 이은 선 (마칭 스퀘어 → 이어 붙인 매끈한 곡선)
-    private static TreeMap<Integer, List<float[]>> iso(float[] h, boolean[] level, int ox, int oz, float step, float off) {
+    private static TreeMap<Integer, List<float[]>> iso(float[] h, boolean[] level, int ox, int oz, float step, float off, int k0) {
         Map<Integer, Map<Integer, int[]>> links = new HashMap<>(); int[] cut = new int[4];
         for (int v = 0; v < M - 1; v++) for (int u = 0; u < M - 1; u++) {
             int a = v * M + u, b = a + 1, c = a + M + 1, e = a + M; float f0 = h[a], f1 = h[b], f2 = h[c], f3 = h[e];
@@ -407,7 +413,7 @@ final class SurfaceLines {
             float mn = Math.min(Math.min(f0, f1), Math.min(f2, f3)), mx = Math.max(Math.max(f0, f1), Math.max(f2, f3));
             int l0 = (int) Math.ceil(mn / step - off), l1 = (int) Math.floor(mx / step - off); boolean steep = mx - mn > 3 * step; // 가파른 옆면은 계곡선만
             for (int l = l0; l <= l1; l++) {
-                if (steep && (l % 5 != 0 || off > 0)) continue;
+                if (steep && (Math.floorMod(l - k0, 5) != 0 || off > 0)) continue;
                 float lv = (l + off) * step; int n = 0;
                 if ((f0 < lv) != (f1 < lv)) cut[n++] = 2 * a; if ((f1 < lv) != (f2 < lv)) cut[n++] = 2 * b + 1; // 변 번호: 가로 2k · 세로 2k+1 (옆 칸과 공유)
                 if ((f3 < lv) != (f2 < lv)) cut[n++] = 2 * e; if ((f0 < lv) != (f3 < lv)) cut[n++] = 2 * a + 1;
