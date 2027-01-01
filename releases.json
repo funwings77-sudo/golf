@@ -4,6 +4,22 @@
  "repo": "funwings77-sudo/golf",
  "releases": [
   {
+   "version": "1.0.81",
+   "code": 82,
+   "date": "2027-01-01T00:48:24.449Z",
+   "bytes": 6271478,
+   "sha256": "a7040675af123ffeb8bdf6fbb7390df800863287409c65b301958fadd3354c1b",
+   "url": "https://github.com/funwings77-sudo/golf/releases/download/v1.0.81/pinpoint-caddie-1.0.81.apk",
+   "page": "https://github.com/funwings77-sudo/golf/releases/tag/v1.0.81",
+   "notes": [
+    "등고선이 사물과 언덕을 고리처럼 겹겹이 감싸요",
+    "공과 홀을 찍은 뒤에도 감싸는 선이 계속 보여요",
+    "사물이 있으면 바닥의 직선 격자를 옅게 해서 등고선이 잘 보여요",
+    "높이 숫자가 가장 낮은 바닥에서 잰 높이로 나와요",
+    "가파른 언덕 가운데에서 등고선이 비던 문제를 고쳤어요"
+   ]
+  },
+  {
    "version": "1.0.80",
    "code": 81,
    "date": "2027-01-01T00:20:51.648Z",
@@ -1060,6 +1076,6 @@
    ]
   }
  ],
- "latest": "1.0.80",
- "updatedAt": "2027-01-01T00:20:55.824Z"
+ "latest": "1.0.81",
+ "updatedAt": "2027-01-01T00:48:29.698Z"
 }
