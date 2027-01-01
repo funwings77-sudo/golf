@@ -79,6 +79,13 @@ public class SurfaceLinesTest {
             for (int i = 0; i < l.w.length; i++) if (crease(l, i)) for (int k = 0; k < l.w[i].length; k += 3) assertTrue("x=" + l.w[i][k], Math.abs(l.w[i][k]) < 0.06);
         }
     }
+    @Test public void linesWrapObjects() { // 바닥 위 둥근 통(지름 36cm · 높이 45cm)과 상자: 첫 장부터 옆면을 같은 높이로 감싸는 선 · 통에서는 둥글게 휨
+        Sdf g = OBJ; float[] m = pose(1.4, 38), d = render(g, m, 0.004, 3); SurfaceLines s = new SurfaceLines(); for (int i = 0; i < 6; i++) s.add(render(g, m, 0.004, i), null, W, H, F, F, CX, CY, m); SurfaceLines.Lines l = s.lines(m, d, W, H, F, F, CX, CY);
+        int side = 0; double bend = 0; for (int i = 0; i < l.w.length; i++) { float[] p = l.w[i]; if (mesh(l, i) || crease(l, i) || l.wd[i] == SurfaceLines.BAND_W || p[1] < 0.06 || p[1] > 0.4) continue; boolean cyl = true; for (int k = 0; k < p.length; k += 3) { assertTrue("표면에서 " + g.at(p[k], p[k + 1], p[k + 2]), Math.abs(g.at(p[k], p[k + 1], p[k + 2])) < 0.03); assertEquals(p[1], p[k + 1], 0.012); cyl &= Math.hypot(p[k] + .3, p[k + 2] + 1.5) < 0.22; } side++; if (cyl) { int e = p.length - 3, q = p.length / 6 * 3; double L = Math.hypot(p[e] - p[0], p[e + 2] - p[2]); bend = Math.max(bend, Math.abs((p[e] - p[0]) * (p[2] - p[q + 2]) - (p[0] - p[q]) * (p[e + 2] - p[2])) / L); } }
+        System.out.println("object side lines " + side + " bend " + bend); assertTrue("옆면 선 " + side, side >= 8); assertTrue("통을 둥글게 " + bend, bend > 0.05);
+        assertTrue("첫 장부터", new SurfaceLines().lines(m, d, W, H, F, F, CX, CY).w.length > 10);
+    }
+    static final Sdf OBJ = (x, y, z) -> Math.min(y, Math.min(Math.max(Math.hypot(x + .3, z + 1.5) - .18, y - .45), Math.max(y - .35, Math.max(Math.abs((x - .3) * .87 + (z + 1.35) * .5) - .16, Math.abs((z + 1.35) * .87 - (x - .3) * .5) - .13))));
     @Test public void noLineAcrossGap() { // 책상(높이 0.7m) 끝과 바닥 사이 허공에는 선이 없음
         Sdf s = (x, y, z) -> Math.min(y, Math.max(y - 0.7, -1.2 - z)); SurfaceLines.Lines l = run(s, pose(1.4, 35), 0.004, 8); assertTrue(l.w.length > 10); assertTrue("" + worst(s, l), worst(s, l) < 0.03);
     }
@@ -87,7 +94,10 @@ public class SurfaceLinesTest {
         for (int i = 0; i < 6; i++) s.compute(render(box, m, 0.003, i), W, H, F, F, CX, CY, m); SurfaceLines.Lines l = null; for (int i = 0; i < 8; i++) l = s.compute(render(flat, m, 0.003, i + 9), W, H, F, F, CX, CY, m);
         assertTrue("" + worst(flat, l), worst(flat, l) < 0.02);
     }
-    @Test public void floorBeforeDepth() { SurfaceLines.Lines f = SurfaceLines.floor(); assertTrue(f.w.length > 60); for (float[] p : f.w) for (int k = 1; k < p.length; k += 3) assertEquals(-1.4f, p[k], 0); }
+    @Test public void floorOnlyInsideFoundPlane() { // AR이 찾은 바닥 안에만 격자
+        float[] p = {-1, 0, -1, 1, 0, -1, 1, 0, -2, 0, 0, -2, 0, 0, -3, -1, 0, -3}; SurfaceLines.Lines f = SurfaceLines.floorIn(java.util.Collections.singletonList(p)); assertTrue(f.w.length > 15);
+        for (float[] q : f.w) for (int k = 0; k < q.length; k += 3) { assertEquals(0, q[k + 1], 0); assertFalse("찾지 않은 곳", q[k] > 0.01 && q[k + 2] < -2.01); }
+    }
     @Test public void emptyDepthAndSpeed() {
         assertEquals(0, new SurfaceLines().compute(new float[W * H], W, H, F, F, CX, CY, pose(1.5, 40)).w.length);
         float[] m = pose(1.5, 40), d = render(HILL, m, 0.003, 1); SurfaceLines s = new SurfaceLines();
